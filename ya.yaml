@@ -1,0 +1,492 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Windows EBS Disk Usage Reporter - Attaches IAM role to Windows EC2 instances,
+  collects disk usage via SSM Run Command, and uploads CSV to S3.
+
+Parameters:
+  S3BucketName:
+    Type: String
+    Description: Name of your existing S3 bucket to store the CSV reports
+    Default: "your-existing-bucket-name"
+
+  S3KeyPrefix:
+    Type: String
+    Description: S3 key prefix (folder) for the CSV reports
+    Default: "disk-reports/"
+
+  TargetTagKey:
+    Type: String
+    Description: >
+      (Optional) EC2 tag key to filter which instances to scan.
+      Leave blank to scan ALL running Windows instances.
+    Default: ""
+
+  TargetTagValue:
+    Type: String
+    Description: EC2 tag value to match (used only if TargetTagKey is set)
+    Default: ""
+
+# ─────────────────────────────────────────────────────────────────────────────
+# IAM ROLE FOR EC2 INSTANCES
+# ─────────────────────────────────────────────────────────────────────────────
+Resources:
+
+  # Role attached to Windows EC2 instances so SSM Agent can communicate
+  WindowsDiskReporterInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "WindowsDiskReporter-InstanceRole-${AWS::Region}"
+      Description: "Allows SSM Agent to manage the instance and write disk reports to S3"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # Core SSM connectivity (Run Command, Session Manager, Patch Manager)
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: DiskReporterS3WritePolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: AllowS3ReportUpload
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:PutObjectAcl
+                Resource: !Sub "arn:aws:s3:::${S3BucketName}/${S3KeyPrefix}*"
+
+  WindowsDiskReporterInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: WindowsDiskReporter-InstanceProfile
+      Roles:
+        - !Ref WindowsDiskReporterInstanceRole
+
+# ─────────────────────────────────────────────────────────────────────────────
+# LAMBDA EXECUTION ROLE
+# ─────────────────────────────────────────────────────────────────────────────
+
+  LambdaDiskReporterRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "WindowsDiskReporter-LambdaRole-${AWS::Region}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DiskReporterLambdaPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # EC2 – describe instances and volumes
+              - Sid: EC2Describe
+                Effect: Allow
+                Action:
+                  - ec2:DescribeInstances
+                  - ec2:DescribeVolumes
+                  - ec2:DescribeInstanceAttribute
+                Resource: "*"
+
+              # IAM – attach role/profile to instances that lack one
+              - Sid: IAMManageProfile
+                Effect: Allow
+                Action:
+                  - iam:PassRole
+                  - iam:GetInstanceProfile
+                  - iam:ListInstanceProfiles
+                  - iam:AttachRolePolicy
+                Resource: "*"
+
+              # EC2 – associate instance profile
+              - Sid: EC2AssociateProfile
+                Effect: Allow
+                Action:
+                  - ec2:AssociateIamInstanceProfile
+                Resource: "*"
+
+              # SSM – send commands and poll results
+              - Sid: SSMRunCommand
+                Effect: Allow
+                Action:
+                  - ssm:SendCommand
+                  - ssm:GetCommandInvocation
+                  - ssm:ListCommandInvocations
+                  - ssm:DescribeInstanceInformation
+                Resource: "*"
+
+              # S3 – write the consolidated CSV and per-instance raw outputs
+              - Sid: S3Write
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub "arn:aws:s3:::${S3BucketName}"
+                  - !Sub "arn:aws:s3:::${S3BucketName}/*"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# LAMBDA FUNCTION
+# ─────────────────────────────────────────────────────────────────────────────
+
+  WindowsDiskReporterLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: WindowsDiskReporter
+      Description: >
+        Discovers Windows EC2 instances, ensures SSM role is attached,
+        collects EBS disk usage via SSM Run Command, and writes a CSV to S3.
+      Handler: index.lambda_handler
+      Runtime: python3.12
+      Role: !GetAtt LambdaDiskReporterRole.Arn
+      Timeout: 600        # 10 min – accommodates large fleets
+      MemorySize: 512
+      Environment:
+        Variables:
+          S3_BUCKET: !Ref S3BucketName
+          S3_PREFIX: !Ref S3KeyPrefix
+          TARGET_TAG_KEY: !Ref TargetTagKey
+          TARGET_TAG_VALUE: !Ref TargetTagValue
+          BASELINE_PROFILE: WindowsDiskReporter-InstanceProfile
+          BASELINE_ROLE: !Sub "WindowsDiskReporter-InstanceRole-${AWS::Region}"
+          SSM_POLICY_ARN: arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Code:
+        ZipFile: |
+          """
+          Windows EBS Disk Usage Reporter
+          ================================
+          1.  Discovers all running Windows EC2 instances (optionally filtered by tag).
+          2.  Ensures every instance has an IAM profile with SSM permissions.
+          3.  Runs a PowerShell script via SSM Run Command to gather:
+                – Logical disk stats (drive letter, size, used, free, %)
+                – Attached EBS volume metadata from EC2 API
+          4.  Merges the data and writes one consolidated CSV to S3.
+
+          CSV columns:
+            hostname, ip, ec2_name, os_type, filesystem, size, used,
+            available, use_percent, mountpoint, volume_type,
+            total_all_volumes, above_2T
+          """
+
+          import boto3, csv, io, json, logging, os, time
+          from datetime import datetime, timezone
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          S3_BUCKET      = os.environ["S3_BUCKET"]
+          S3_PREFIX      = os.environ.get("S3_PREFIX", "disk-reports/")
+          TAG_KEY        = os.environ.get("TARGET_TAG_KEY", "")
+          TAG_VALUE      = os.environ.get("TARGET_TAG_VALUE", "")
+          BASELINE_PROF  = os.environ.get("BASELINE_PROFILE", "WindowsDiskReporter-InstanceProfile")
+          BASELINE_ROLE  = os.environ.get("BASELINE_ROLE", "")
+          SSM_POLICY_ARN = os.environ.get("SSM_POLICY_ARN", "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore")
+
+          # PowerShell script executed on each Windows instance via SSM Run Command.
+          # Returns a JSON array – one object per logical drive.
+          POWERSHELL_SCRIPT = r"""
+          $hostname = $env:COMPUTERNAME
+          $ip       = (Get-NetIPAddress -AddressFamily IPv4 |
+                       Where-Object { $_.InterfaceAlias -notmatch 'Loopback' } |
+                       Select-Object -First 1).IPAddress
+
+          $drives = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Root -match '^[A-Z]:\\$' }
+          $results = @()
+
+          foreach ($d in $drives) {
+              $usedGB      = [math]::Round(($d.Used) / 1GB, 2)
+              $freeGB      = [math]::Round(($d.Free) / 1GB, 2)
+              $totalGB     = [math]::Round(($d.Used + $d.Free) / 1GB, 2)
+              $usePercent  = if ($totalGB -gt 0) { [math]::Round(($usedGB / $totalGB) * 100, 1) } else { 0 }
+              $mountpoint  = $d.Root.TrimEnd('\')
+
+              $results += [PSCustomObject]@{
+                  hostname   = $hostname
+                  ip         = $ip
+                  filesystem = "NTFS"
+                  size_gb    = $totalGB
+                  used_gb    = $usedGB
+                  free_gb    = $freeGB
+                  use_pct    = $usePercent
+                  mountpoint = $mountpoint
+              }
+          }
+
+          $results | ConvertTo-Json -Compress
+          """
+
+          # ──────────────────────────────────────────────────────────────────────
+          def lambda_handler(event, context):
+              ec2  = boto3.client("ec2")
+              iam  = boto3.client("iam")
+              ssm  = boto3.client("ssm")
+              s3   = boto3.client("s3")
+
+              instances = discover_windows_instances(ec2)
+              logger.info(f"Discovered {len(instances)} Windows instance(s)")
+
+              ensure_ssm_roles(instances, ec2, iam)
+
+              # Wait a moment for profile associations to propagate
+              if instances:
+                  time.sleep(10)
+
+              rows = collect_disk_data(instances, ec2, ssm)
+              write_csv_to_s3(rows, s3)
+
+              return {"status": "OK", "instances_scanned": len(instances), "rows_written": len(rows)}
+
+
+          # ──────────────────────────────────────────────────────────────────────
+          def discover_windows_instances(ec2):
+              """Return list of running Windows instance dicts."""
+              filters = [
+                  {"Name": "instance-state-name", "Values": ["running"]},
+                  {"Name": "platform",             "Values": ["windows"]},
+              ]
+              if TAG_KEY and TAG_VALUE:
+                  filters.append({"Name": f"tag:{TAG_KEY}", "Values": [TAG_VALUE]})
+
+              instances = []
+              paginator = ec2.get_paginator("describe_instances")
+              for page in paginator.paginate(Filters=filters):
+                  for res in page["Reservations"]:
+                      for inst in res["Instances"]:
+                          instances.append(inst)
+              return instances
+
+
+          # ──────────────────────────────────────────────────────────────────────
+          def ensure_ssm_roles(instances, ec2, iam):
+              """
+              For instances without an IAM profile: attach the baseline profile.
+              For instances with an existing profile: make sure SSM policy is attached
+              to every role in that profile.
+              """
+              for inst in instances:
+                  iid     = inst["InstanceId"]
+                  profile = inst.get("IamInstanceProfile")
+
+                  if profile:
+                      try:
+                          prof_name = profile["Arn"].split("/")[-1]
+                          prof_data = iam.get_instance_profile(InstanceProfileName=prof_name)
+                          for role in prof_data["InstanceProfile"]["Roles"]:
+                              iam.attach_role_policy(
+                                  RoleName=role["RoleName"],
+                                  PolicyArn=SSM_POLICY_ARN,
+                              )
+                              logger.info(f"Ensured SSM policy on role {role['RoleName']} for {iid}")
+                      except Exception as e:
+                          logger.error(f"Could not update role for {iid}: {e}")
+                  else:
+                      try:
+                          ec2.associate_iam_instance_profile(
+                              IamInstanceProfile={"Name": BASELINE_PROF},
+                              InstanceId=iid,
+                          )
+                          logger.info(f"Attached baseline profile to {iid}")
+                      except Exception as e:
+                          logger.error(f"Could not attach profile to {iid}: {e}")
+
+
+          # ──────────────────────────────────────────────────────────────────────
+          def get_instance_volumes(ec2_client, instance_id):
+              """Return list of EBS volume details attached to the instance."""
+              resp = ec2_client.describe_instances(InstanceIds=[instance_id])
+              inst = resp["Reservations"][0]["Instances"][0]
+              vol_ids = [m["Ebs"]["VolumeId"] for m in inst.get("BlockDeviceMappings", []) if "Ebs" in m]
+              if not vol_ids:
+                  return []
+              vols = ec2_client.describe_volumes(VolumeIds=vol_ids)["Volumes"]
+              return vols
+
+
+          def total_ebs_size_gb(volumes):
+              return sum(v.get("Size", 0) for v in volumes)   # Size is already in GiB
+
+
+          # ──────────────────────────────────────────────────────────────────────
+          def collect_disk_data(instances, ec2, ssm):
+              """
+              Send PowerShell via SSM Run Command to each instance,
+              collect results, enrich with EC2 volume metadata.
+              """
+              # Build a quick lookup: instance_id → instance dict
+              inst_map = {i["InstanceId"]: i for i in instances}
+
+              # Check which instances are currently registered with SSM
+              ssm_online = set()
+              try:
+                  paginator = ssm.get_paginator("describe_instance_information")
+                  for page in paginator.paginate():
+                      for info in page["InstanceInformationList"]:
+                          if info.get("PingStatus") == "Online":
+                              ssm_online.add(info["InstanceId"])
+              except Exception as e:
+                  logger.warning(f"Could not list SSM instances: {e}")
+
+              # Filter to instances that are SSM-reachable
+              reachable = [iid for iid in inst_map if iid in ssm_online]
+              logger.info(f"{len(reachable)} of {len(instances)} instance(s) are SSM-reachable")
+
+              if not reachable:
+                  logger.warning("No instances are SSM-reachable. Check SSM Agent status and IAM profile.")
+                  return []
+
+              # Send Run Command (batch to all reachable targets)
+              send_resp = ssm.send_command(
+                  InstanceIds=reachable,
+                  DocumentName="AWS-RunPowerShellScript",
+                  Parameters={"commands": [POWERSHELL_SCRIPT]},
+                  TimeoutSeconds=120,
+                  Comment="WindowsDiskReporter – disk usage collection",
+              )
+              command_id = send_resp["Command"]["CommandId"]
+              logger.info(f"SSM Command ID: {command_id}")
+
+              # Poll until all invocations complete (max ~5 min)
+              deadline = time.time() + 300
+              while time.time() < deadline:
+                  time.sleep(15)
+                  invocations = ssm.list_command_invocations(
+                      CommandId=command_id, Details=False
+                  )["CommandInvocations"]
+                  pending = [i for i in invocations if i["Status"] in ("Pending", "InProgress")]
+                  if not pending:
+                      break
+                  logger.info(f"Waiting – {len(pending)} invocation(s) still running …")
+
+              # Collect rows
+              all_rows = []
+
+              for iid in reachable:
+                  inst       = inst_map[iid]
+                  ec2_name   = next(
+                      (t["Value"] for t in inst.get("Tags", []) if t["Key"] == "Name"), iid
+                  )
+                  os_type    = "Windows"
+                  volumes    = get_instance_volumes(ec2, iid)
+                  total_all  = total_ebs_size_gb(volumes)
+                  # Determine the primary volume type (first attached)
+                  primary_vol_type = volumes[0].get("VolumeType", "unknown") if volumes else "unknown"
+                  # above_2T: is any single volume > 2 TiB?
+                  above_2t   = any(v.get("Size", 0) > 2048 for v in volumes)
+
+                  try:
+                      result = ssm.get_command_invocation(
+                          CommandId=command_id,
+                          InstanceId=iid,
+                      )
+                      if result["Status"] not in ("Success",):
+                          logger.warning(f"Command did not succeed on {iid}: {result['Status']}")
+                          continue
+
+                      raw_json = result.get("StandardOutputContent", "[]").strip()
+                      # PowerShell may return a single object (not array) for one drive
+                      if raw_json.startswith("{"):
+                          raw_json = f"[{raw_json}]"
+
+                      drives = json.loads(raw_json)
+                      hostname = drives[0].get("hostname", iid) if drives else iid
+                      ip       = drives[0].get("ip", "")       if drives else ""
+
+                      for drv in drives:
+                          all_rows.append({
+                              "hostname":         hostname,
+                              "ip":               ip,
+                              "ec2_name":         ec2_name,
+                              "os_type":          os_type,
+                              "filesystem":       drv.get("filesystem", "NTFS"),
+                              "size":             drv.get("size_gb", 0),
+                              "used":             drv.get("used_gb", 0),
+                              "available":        drv.get("free_gb", 0),
+                              "use_percent":      drv.get("use_pct", 0),
+                              "mountpoint":       drv.get("mountpoint", ""),
+                              "volume_type":      primary_vol_type,
+                              "total_all_volumes": total_all,
+                              "above_2T":         "Yes" if above_2t else "No",
+                          })
+
+                  except Exception as e:
+                      logger.error(f"Failed to retrieve result for {iid}: {e}")
+
+              return all_rows
+
+
+          # ──────────────────────────────────────────────────────────────────────
+          def write_csv_to_s3(rows, s3):
+              """Write all rows as a CSV to S3."""
+              fieldnames = [
+                  "hostname", "ip", "ec2_name", "os_type",
+                  "filesystem", "size", "used", "available",
+                  "use_percent", "mountpoint", "volume_type",
+                  "total_all_volumes", "above_2T",
+              ]
+              buf = io.StringIO()
+              writer = csv.DictWriter(buf, fieldnames=fieldnames)
+              writer.writeheader()
+              writer.writerows(rows)
+
+              ts   = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+              key  = f"{S3_PREFIX}disk-report-{ts}.csv"
+              body = buf.getvalue().encode("utf-8")
+
+              s3.put_object(
+                  Bucket=S3_BUCKET,
+                  Key=key,
+                  Body=body,
+                  ContentType="text/csv",
+              )
+              logger.info(f"CSV written → s3://{S3_BUCKET}/{key}  ({len(rows)} rows)")
+              return key
+
+# ─────────────────────────────────────────────────────────────────────────────
+# OUTPUTS
+# ─────────────────────────────────────────────────────────────────────────────
+
+Outputs:
+  InstanceRoleName:
+    Description: "IAM Role to attach to your Windows EC2 instances"
+    Value: !Ref WindowsDiskReporterInstanceRole
+    Export:
+      Name: !Sub "${AWS::StackName}-InstanceRoleName"
+
+  InstanceProfileName:
+    Description: "IAM Instance Profile name to attach to Windows instances"
+    Value: !Ref WindowsDiskReporterInstanceProfile
+    Export:
+      Name: !Sub "${AWS::StackName}-InstanceProfileName"
+
+  LambdaFunctionName:
+    Description: "Lambda function – invoke manually or schedule to run the disk report"
+    Value: !Ref WindowsDiskReporterLambda
+
+  LambdaFunctionArn:
+    Description: "Lambda function ARN"
+    Value: !GetAtt WindowsDiskReporterLambda.Arn
+
+  HowToAttachRoleToExistingInstance:
+    Description: "AWS CLI command to attach the profile to an existing instance"
+    Value: !Sub >
+      aws ec2 associate-iam-instance-profile
+        --instance-id i-XXXXXXXXXXXXXXXXX
+        --iam-instance-profile Name=${WindowsDiskReporterInstanceProfile}
+
+  HowToInvokeLambda:
+    Description: "AWS CLI command to trigger a manual scan"
+    Value: !Sub >
+      aws lambda invoke
+        --function-name ${WindowsDiskReporterLambda}
+        --region ${AWS::Region}
+        /tmp/response.json

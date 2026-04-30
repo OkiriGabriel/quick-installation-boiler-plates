@@ -1,0 +1,555 @@
+---
+# check_ebs_usage.yml
+# Checks EBS disk usage across all servers and saves results to a CSV file
+# Compatible with AWX / Ansible Automation Platform
+#
+# CSV paths: first play creates a controller temp dir; same host pattern as the disk play
+# with connection: local so AWX Job Limit (e.g. one IP) does NOT skip Prep/Finalize — Limit
+# excludes hosts: localhost, which previously skipped those plays and blocked S3 upload.
+# One instance only (pick ONE):
+#   AWX Job Template → Limit: 192.168.4.127   (simplest; matches inventory_hostname)
+#   OR extra vars:  target_host: "192.168.4.127"   OR   ebs_host_limit: "192.168.4.127"
+#   OR inventory source filters so this job's inventory is literally one host (no second inventory on the template).
+# EE env: use ANSIBLE_COLLECTIONS_PATH (singular), not ANSIBLE_COLLECTIONS_PATHS.
+# Job log should show play "Prep controller paths..." before "Check EBS Disk Usage"; if not, sync this file to the runner.
+
+- name: Prep controller paths for EBS CSV reports
+  hosts: "{{ ebs_host_limit | default(target_host | default('all', true), true) }}"
+  gather_facts: false
+  connection: local
+  become: false
+  tasks:
+    - name: Create writable directory for job CSV files
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: _ebs_reports
+      register: ebs_csv_workdir
+      run_once: true
+
+    - name: Record CSV paths for delegated tasks and finalize play
+      ansible.builtin.set_fact:
+        ebs_success_csv: "{{ hostvars[ansible_play_hosts_all[0]].ebs_csv_workdir.path }}/ebs_usage_report.csv"
+        ebs_failed_csv: "{{ hostvars[ansible_play_hosts_all[0]].ebs_csv_workdir.path }}/ebs_failed_hosts.csv"
+
+- name: Check EBS Disk Usage
+  hosts: "{{ ebs_host_limit | default(target_host | default('all', true), true) }}"
+  gather_facts: false
+  become: false
+  ignore_unreachable: true
+  vars:
+    ansible_python_interpreter: auto_silent
+    ansible_ssh_extra_args: "-o BatchMode=yes -o PreferredAuthentications=publickey"
+    ebs_success_csv: "{{ hostvars[inventory_hostname].ebs_success_csv | default('/tmp/ebs_usage_report.csv') }}"
+    ebs_failed_csv: "{{ hostvars[inventory_hostname].ebs_failed_csv | default('/tmp/ebs_failed_hosts.csv') }}"
+
+  tasks:
+
+    - name: Clear old CSV files (run once)
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ ebs_success_csv }}"
+        - "{{ ebs_failed_csv }}"
+      delegate_to: localhost
+      run_once: true
+      ignore_errors: true
+
+    # Inventory often exposes EC2 tags as host var `tags` (conflicts with Ansible reserved `tags`).
+    - name: Copy EC2 tags to ec2_tags for this play
+      set_fact:
+        ec2_tags: "{{ tags | default({}, true) }}"
+
+    - name: Detect OS type from AWS platform tag
+      set_fact:
+        detected_os: >-
+          {%- if platform is defined and platform | lower == 'windows' -%}
+            windows
+          {%- elif ec2_tags.OS is defined and ec2_tags.OS | lower == 'windows' -%}
+            windows
+          {%- elif ec2_tags.OS is defined and ec2_tags.OS | lower in ['ubuntu', 'debian'] -%}
+            ubuntu
+          {%- elif ec2_tags.OS is defined and ec2_tags.OS | lower in ['amazon', 'amzn', 'rhel', 'centos'] -%}
+            amazon
+          {%- elif ec2_tags.os is defined and ec2_tags.os | lower == 'windows' -%}
+            windows
+          {%- elif ec2_tags.os is defined and ec2_tags.os | lower in ['ubuntu', 'debian'] -%}
+            ubuntu
+          {%- elif ec2_tags.os is defined and ec2_tags.os | lower in ['amazon', 'amzn', 'rhel', 'centos'] -%}
+            amazon
+          {%- elif ec2_tags.Platform is defined and ec2_tags.Platform | lower == 'windows' -%}
+            windows
+          {%- elif 'windows' in (ec2_tags.Name | default('') | lower) -%}
+            windows
+          {%- elif 'ubuntu' in (ec2_tags.Name | default('') | lower) or 'debian' in (ec2_tags.Name | default('') | lower) -%}
+            ubuntu
+          {%- elif 'amazon' in (ec2_tags.Name | default('') | lower) or 'amzn' in (ec2_tags.Name | default('') | lower) or 'rhel' in (ec2_tags.Name | default('') | lower) or 'centos' in (ec2_tags.Name | default('') | lower) -%}
+            amazon
+          {%- else -%}
+            unknown
+          {%- endif -%}
+
+    - name: Set ansible_user for Ubuntu
+      set_fact:
+        target_user: "ubuntu"
+      when: detected_os == "ubuntu"
+
+    - name: Set ansible_user for Amazon Linux
+      set_fact:
+        target_user: "ec2-user"
+      when: detected_os == "amazon"
+
+    - name: Set ansible_user for Windows
+      set_fact:
+        target_user: "Administrator"
+      when: detected_os == "windows"
+
+    - name: Set ansible_user as ubuntu for unknown
+      set_fact:
+        target_user: "ubuntu"
+      when: detected_os == "unknown"
+
+    - name: Set WinRM connection variables for Windows hosts
+      set_fact:
+        ansible_connection: winrm
+        ansible_winrm_transport: ntlm
+        ansible_port: 5985
+        ansible_winrm_server_cert_validation: ignore
+      when: detected_os == "windows"
+
+    - name: Test SSH connection as ubuntu
+      raw: echo "connected"
+      register: ssh_check_ubuntu
+      ignore_errors: true
+      ignore_unreachable: true
+      vars:
+        ansible_user: "ubuntu"
+      when: detected_os != "windows"
+
+    - name: Test SSH connection as ec2-user (fallback)
+      raw: echo "connected"
+      register: ssh_check_ec2user
+      ignore_errors: true
+      ignore_unreachable: true
+      vars:
+        ansible_user: "ec2-user"
+      when:
+        - detected_os != "windows"
+        - ssh_check_ubuntu is defined
+        - ssh_check_ubuntu.unreachable is defined and ssh_check_ubuntu.unreachable == true
+          or ssh_check_ubuntu.failed is defined and ssh_check_ubuntu.failed == true
+
+    - name: Set target_user to ubuntu if ubuntu SSH succeeded
+      set_fact:
+        target_user: "ubuntu"
+        host_reachable: true
+      when:
+        - detected_os != "windows"
+        - ssh_check_ubuntu is defined
+        - ssh_check_ubuntu.unreachable is not defined or ssh_check_ubuntu.unreachable == false
+        - ssh_check_ubuntu.failed is not defined or ssh_check_ubuntu.failed == false
+
+    - name: Set target_user to ec2-user if ec2-user SSH succeeded
+      set_fact:
+        target_user: "ec2-user"
+        host_reachable: true
+      when:
+        - detected_os != "windows"
+        - host_reachable is not defined
+        - ssh_check_ec2user is defined
+        - ssh_check_ec2user.unreachable is not defined or ssh_check_ec2user.unreachable == false
+        - ssh_check_ec2user.failed is not defined or ssh_check_ec2user.failed == false
+
+    - name: Mark Linux host as unreachable if both SSH attempts failed
+      set_fact:
+        host_reachable: false
+        fail_reason: "{{ linux_ssh_error_type }}"
+        fail_detail: "{{ linux_ssh_error_detail }}"
+      when:
+        - detected_os != "windows"
+        - host_reachable is not defined
+      vars:
+        _u_msg: "{{ ssh_check_ubuntu.msg | default('') }}"
+        _e_msg: "{{ (ssh_check_ec2user.msg | default('')) if (ssh_check_ec2user is defined and not (ssh_check_ec2user.skipped | default(false))) else '' }}"
+        _combined: "{{ (_u_msg ~ ' ' ~ _e_msg) | lower }}"
+        linux_ssh_error_detail: "{{ (_u_msg ~ ' | ' ~ _e_msg) | trim | regex_replace(',', ';') | truncate(400) }}"
+        linux_ssh_error_type: "{{ 'CONNECTION_TIMEOUT' if ('timed out' in _combined or 'connection timed out' in _combined) else ('PERMISSION_DENIED' if 'permission denied' in _combined else ('NETWORK_UNREACHABLE' if ('no route to host' in _combined or 'host is down' in _combined) else ('DNS_FAILURE' if ('could not resolve hostname' in _combined or 'name or service not known' in _combined) else 'SSH_CONNECT_FAILED'))) }}"
+
+    - name: Mark Windows host as reachable
+      set_fact:
+        host_reachable: true
+        fail_reason: ""
+      when:
+        - detected_os == "windows"
+        - host_reachable is not defined
+
+    - name: Log unreachable Linux hosts to failed CSV
+      become: false
+      lineinfile:
+        path: "{{ ebs_failed_csv }}"
+        line: "{{ inventory_hostname }},{{ ansible_host | default(inventory_hostname) }},{{ ec2_tags.Name | default('N/A') }},{{ detected_os }},{{ fail_reason }},{{ fail_detail | default('SSH failed as ubuntu and ec2-user') | regex_replace(',', ';') }}"
+        create: true
+      delegate_to: localhost
+      when:
+        - host_reachable == false
+      ignore_errors: true
+
+    # -------------------------------------------------------
+    # Linux disk usage
+    # -------------------------------------------------------
+
+    - name: Gather facts - Linux
+      setup:
+      register: linux_setup
+      become: false
+      vars:
+        ansible_user: "{{ target_user }}"
+      when:
+        - host_reachable == true
+        - detected_os != "windows"
+      ignore_errors: true
+      ignore_unreachable: true
+
+    - name: Log Linux setup or privilege escalation failure to failed CSV
+      lineinfile:
+        path: "{{ ebs_failed_csv }}"
+        line: "{{ inventory_hostname }},{{ ansible_host | default(inventory_hostname) }},{{ ec2_tags.Name | default('N/A') }},{{ detected_os }},SETUP_OR_SUDO_FAILED,{{ (linux_setup.msg | default(linux_setup.stderr | default('setup failed'))) | regex_replace(',', ';') | truncate(400) }}"
+        create: true
+      delegate_to: localhost
+      become: false
+      when:
+        - host_reachable == true
+        - detected_os != "windows"
+        - linux_setup is defined
+        - not (linux_setup.skipped | default(false))
+        - (linux_setup.unreachable | default(false)) or (linux_setup.failed | default(false))
+      ignore_errors: true
+
+    - name: Get disk usage - Linux bytes (for total calculation)
+      shell: |
+        df --block-size=1 --output=source,fstype,size,used,avail,pcent,target | tail -n +2 | \
+        grep -v '^tmpfs' | grep -v '^devtmpfs' | grep -v '^overlay' | \
+        grep -v '^/dev/loop' | grep -v '^efivarfs'
+      register: df_bytes
+      become: false
+      vars:
+        ansible_user: "{{ target_user }}"
+      ignore_errors: true
+      ignore_unreachable: true
+      when:
+        - host_reachable == true
+        - detected_os != "windows"
+
+    - name: Get disk usage - Linux human readable (for display)
+      shell: |
+        df -h --output=source,fstype,size,used,avail,pcent,target | tail -n +2 | \
+        grep -v '^tmpfs' | grep -v '^devtmpfs' | grep -v '^overlay' | \
+        grep -v '^/dev/loop' | grep -v '^efivarfs'
+      register: df_human
+      become: false
+      vars:
+        ansible_user: "{{ target_user }}"
+      ignore_errors: true
+      ignore_unreachable: true
+      when:
+        - host_reachable == true
+        - detected_os != "windows"
+
+    - name: Log Linux df command failure to failed CSV
+      lineinfile:
+        path: "{{ ebs_failed_csv }}"
+        line: "{{ inventory_hostname }},{{ ansible_host | default(inventory_hostname) }},{{ ec2_tags.Name | default('N/A') }},{{ detected_os }},DISK_DF_FAILED,{{ (df_bytes.msg | default(df_bytes.stderr | default(''))) | regex_replace(',', ';') | truncate(400) }}"
+        create: true
+      delegate_to: localhost
+      become: false
+      when:
+        - host_reachable == true
+        - detected_os != "windows"
+        - df_bytes is defined
+        - not (df_bytes.skipped | default(false))
+        - (df_bytes.unreachable | default(false)) or (df_bytes.failed | default(false)) or (df_bytes.rc is defined and df_bytes.rc != 0)
+      ignore_errors: true
+
+    - name: Log Linux df human-readable failure to failed CSV
+      lineinfile:
+        path: "{{ ebs_failed_csv }}"
+        line: "{{ inventory_hostname }},{{ ansible_host | default(inventory_hostname) }},{{ ec2_tags.Name | default('N/A') }},{{ detected_os }},DISK_DF_HUMAN_FAILED,{{ (df_human.msg | default(df_human.stderr | default(''))) | regex_replace(',', ';') | truncate(400) }}"
+        create: true
+      delegate_to: localhost
+      become: false
+      when:
+        - host_reachable == true
+        - detected_os != "windows"
+        - df_human is defined
+        - not (df_human.skipped | default(false))
+        - (df_human.unreachable | default(false)) or (df_human.failed | default(false)) or (df_human.rc is defined and df_human.rc != 0)
+      ignore_errors: true
+
+    - name: Calculate total disk size across all volumes - Linux
+      set_fact:
+        total_disk_bytes: >-
+          {{
+            df_bytes.stdout_lines
+            | map('split')
+            | map(attribute=2)
+            | map('int')
+            | sum
+          }}
+      when:
+        - host_reachable == true
+        - detected_os != "windows"
+        - df_bytes is defined
+        - df_bytes is not skipped
+        - df_bytes.rc is defined
+        - df_bytes.rc == 0
+        - df_bytes.stdout_lines | length > 0
+
+    - name: Convert total bytes to human readable - Linux
+      set_fact:
+        total_disk_human: >-
+          {%- set total = total_disk_bytes | int -%}
+          {%- if total >= 1099511627776 -%}
+            {{ (total / 1099511627776) | round(1) }}T
+          {%- elif total >= 1073741824 -%}
+            {{ (total / 1073741824) | round(1) }}G
+          {%- elif total >= 1048576 -%}
+            {{ (total / 1048576) | round(1) }}M
+          {%- else -%}
+            {{ total }}B
+          {%- endif -%}
+      when:
+        - host_reachable == true
+        - detected_os != "windows"
+        - total_disk_bytes is defined
+
+    - name: Build CSV rows for Linux host
+      set_fact:
+        csv_rows: >-
+          {%- set rows = [] -%}
+          {%- for line in df_human.stdout_lines | default([]) -%}
+            {%- set parts = line.split() -%}
+            {%- if parts | length >= 7 -%}
+              {%- set filesystem = parts[0] -%}
+              {%- set size = parts[2] -%}
+              {%- set used = parts[3] -%}
+              {%- set avail = parts[4] -%}
+              {%- set pct = parts[5] -%}
+              {%- set mount = parts[6] -%}
+              {%- set matched = df_bytes.stdout_lines | select('search', filesystem | regex_escape) | list -%}
+              {%- set size_b = matched[0].split()[2] | default('0') | int if matched | length > 0 else 0 -%}
+              {%- set volume_type = 'root' if mount == '/' else 'mounted' -%}
+              {%- set above_2t = 'YES' if size_b >= 2199023255552 else 'NO' -%}
+              {%- set total_h = total_disk_human | default('N/A') -%}
+              {%- set row = inventory_hostname + ',' +
+                            (ansible_host | default(inventory_hostname)) + ',' +
+                            (ec2_tags.Name | default('N/A')) + ',' +
+                            detected_os + ',' +
+                            filesystem + ',' +
+                            size + ',' +
+                            used + ',' +
+                            avail + ',' +
+                            pct + ',' +
+                            mount + ',' +
+                            volume_type + ',' +
+                            total_h + ',' +
+                            above_2t -%}
+              {%- set _ = rows.append(row) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ rows }}
+      when:
+        - host_reachable == true
+        - detected_os != "windows"
+        - df_human is defined
+        - df_human is not skipped
+        - df_human.rc is defined
+        - df_human.rc == 0
+        - df_human.stdout_lines | length > 0
+
+    # -------------------------------------------------------
+    # Windows disk usage
+    # -------------------------------------------------------
+
+    - name: Copy Windows disk script to remote host
+      win_copy:
+        content: |
+          $rows = @()
+          $drives = Get-PSDrive -PSProvider FileSystem
+          $totalBytes = 0
+          foreach ($d in $drives) { $totalBytes += ($d.Used + $d.Free) }
+
+          foreach ($d in $drives) {
+            $totalDrive = $d.Used + $d.Free
+            $used       = $d.Used
+            $free       = $d.Free
+            if ($totalDrive -gt 0) { $pct = [math]::Round(($used / $totalDrive) * 100, 1) } else { $pct = 0 }
+            $sizeHuman  = [math]::Round($totalDrive / 1GB, 2)
+            $usedHuman  = [math]::Round($used / 1GB, 2)
+            $freeHuman  = [math]::Round($free / 1GB, 2)
+            if ($d.Root -eq 'C:\') { $volType = 'root' } else { $volType = 'mounted' }
+            if ($totalDrive -ge 2199023255552) { $above2T = 'YES' } else { $above2T = 'NO' }
+            $totalAllGB = [math]::Round($totalBytes / 1GB, 2)
+            if ($totalBytes -ge 1099511627776) {
+              $totalHuman = [string][math]::Round($totalBytes / 1TB, 1) + 'T'
+            } else {
+              $totalHuman = [string]$totalAllGB + 'G'
+            }
+            $line = $d.Name + ':,' + $d.Root + ',' + $sizeHuman + 'G,' + $usedHuman + 'G,' + $freeHuman + 'G,' + $pct + '%,' + $d.Root + ',' + $volType + ',' + $totalHuman + ',' + $above2T
+            $rows += $line
+          }
+          $rows
+        dest: 'C:\Windows\Temp\get_disk_usage.ps1'
+      register: win_copy_script
+      when:
+        - host_reachable == true
+        - detected_os == "windows"
+      ignore_errors: true
+      ignore_unreachable: true
+
+    - name: Get disk usage - Windows
+      win_shell: 'powershell.exe -ExecutionPolicy Bypass -File C:\Windows\Temp\get_disk_usage.ps1'
+      register: win_disk
+      ignore_errors: true
+      ignore_unreachable: true
+      when:
+        - host_reachable == true
+        - detected_os == "windows"
+
+    - name: Log Windows WinRM or disk collection failures to failed CSV
+      vars:
+        _raw_msg: "{{ (win_copy_script.msg | default('')) ~ ' | ' ~ (win_disk.msg | default('')) ~ ' | ' ~ (win_disk.stderr | default('')) }}"
+        win_fail_detail: "{{ _raw_msg | trim | regex_replace(',', ';') | truncate(400) }}"
+        win_fail_type: "{{ 'WINRM_AUTH_OR_PASSWORD' if ('password' in (_raw_msg | lower) or 'credential' in (_raw_msg | lower)) else ('WINRM_UNREACHABLE' if ('connection refused' in (_raw_msg | lower) or 'timed out' in (_raw_msg | lower)) else 'WINRM_OR_DISK_SCRIPT_FAILED') }}"
+      lineinfile:
+        path: "{{ ebs_failed_csv }}"
+        line: "{{ inventory_hostname }},{{ ansible_host | default(inventory_hostname) }},{{ ec2_tags.Name | default('N/A') }},windows,{{ win_fail_type }},{{ win_fail_detail }}"
+        create: true
+      delegate_to: localhost
+      become: false
+      when:
+        - detected_os == "windows"
+        - host_reachable | default(false)
+        - win_copy_script is defined
+        - win_disk is defined
+        - not (
+            (not (win_copy_script.skipped | default(false)))
+            and (not (win_copy_script.unreachable | default(false)))
+            and (not (win_copy_script.failed | default(false)))
+            and (not (win_disk.skipped | default(false)))
+            and (not (win_disk.unreachable | default(false)))
+            and (not (win_disk.failed | default(false)))
+            and ((win_disk.stdout_lines | default([]) | length) > 0)
+          )
+      ignore_errors: true
+
+    - name: Build CSV rows for Windows host
+      set_fact:
+        csv_rows: >-
+          {{
+            csv_rows | default([]) + [
+              inventory_hostname + ',' +
+              (ansible_host | default(inventory_hostname)) + ',' +
+              (ec2_tags.Name | default('N/A')) + ',' +
+              'windows,' +
+              item
+            ]
+          }}
+      loop: "{{ win_disk.stdout_lines | default([]) }}"
+      when:
+        - host_reachable == true
+        - detected_os == "windows"
+        - win_disk is defined
+        - win_disk.stdout_lines is defined
+        - win_disk.stdout_lines | length > 0
+
+    # -------------------------------------------------------
+    # Write results
+    # -------------------------------------------------------
+
+    - name: Write successful CSV rows to controller
+      become: false
+      lineinfile:
+        path: "{{ ebs_success_csv }}"
+        line: "{{ item }}"
+        create: true
+      delegate_to: localhost
+      loop: "{{ csv_rows | default([]) }}"
+      when: csv_rows is defined and csv_rows | length > 0
+
+
+# -------------------------------------------------------
+# Finalize and Push to S3
+# -------------------------------------------------------
+
+- name: Finalize and Push to S3
+  hosts: "{{ ebs_host_limit | default(target_host | default('all', true), true) }}"
+  gather_facts: false
+  connection: local
+  become: false
+  vars:
+    ansible_python_interpreter: auto_silent
+    ebs_success_csv: "{{ hostvars[inventory_hostname].ebs_success_csv | default('/tmp/ebs_usage_report.csv') }}"
+    ebs_failed_csv: "{{ hostvars[inventory_hostname].ebs_failed_csv | default('/tmp/ebs_failed_hosts.csv') }}"
+
+  tasks:
+
+    - name: Gather controller date_time for S3 filenames
+      ansible.builtin.setup:
+        gather_subset: date_time
+      run_once: true
+      register: ebs_finalize_datetime
+
+    - name: Set timestamp for S3 filenames
+      ansible.builtin.set_fact:
+        report_timestamp: "{{ ebs_finalize_datetime.ansible_facts.ansible_date_time.date }}_{{ ebs_finalize_datetime.ansible_facts.ansible_date_time.hour }}-{{ ebs_finalize_datetime.ansible_facts.ansible_date_time.minute }}"
+      run_once: true
+
+    - name: Ensure success CSV header exists at top
+      ansible.builtin.lineinfile:
+        path: "{{ ebs_success_csv }}"
+        insertbefore: BOF
+        line: "hostname,ip,ec2_name,os_type,filesystem,size,used,available,use_percent,mountpoint,volume_type,total_all_volumes,above_2T"
+        create: true
+      run_once: true
+
+    # error_type examples: PERMISSION_DENIED, CONNECTION_TIMEOUT, SSH_CONNECT_FAILED,
+    # SETUP_OR_SUDO_FAILED, DISK_DF_FAILED, WINRM_AUTH_OR_PASSWORD, WINRM_OR_DISK_SCRIPT_FAILED
+    - name: Ensure failed CSV header exists at top
+      ansible.builtin.lineinfile:
+        path: "{{ ebs_failed_csv }}"
+        insertbefore: BOF
+        line: "hostname,ip,ec2_name,detected_os,error_type,error_message"
+        create: true
+      run_once: true
+
+    - name: Upload success CSV to S3
+      amazon.aws.s3_object:
+        bucket: ebs-reports-013680824902-eu-west-1
+        object: "ebs-reports/ebs_usage_report_{{ report_timestamp }}.csv"
+        src: "{{ ebs_success_csv }}"
+        mode: put
+        region: eu-west-1
+      register: s3_success_upload
+      ignore_errors: true
+      run_once: true
+
+    - name: Upload failed hosts CSV to S3
+      amazon.aws.s3_object:
+        bucket: ebs-reports-013680824902-eu-west-1
+        object: "ebs-reports/ebs_failed_hosts_{{ report_timestamp }}.csv"
+        src: "{{ ebs_failed_csv }}"
+        mode: put
+        region: eu-west-1
+      register: s3_failed_upload
+      ignore_errors: true
+      run_once: true
+
+    - name: Summary
+      ansible.builtin.debug:
+        msg:
+          - "✅ Success report  : {{ ebs_success_csv }}"
+          - "❌ Failed hosts    : {{ ebs_failed_csv }}"
+          - "☁️  S3 success upload : {{ 'OK' if s3_success_upload is not failed else 'FAILED - check IAM permissions' }}"
+          - "☁️  S3 failed upload  : {{ 'OK' if s3_failed_upload is not failed else 'FAILED - check IAM permissions' }}"
+          - "📁 S3 path: s3://ebs-reports-013680824902-eu-west-1/ebs-reports/ebs_usage_report_{{ report_timestamp }}.csv"
+      run_once: true

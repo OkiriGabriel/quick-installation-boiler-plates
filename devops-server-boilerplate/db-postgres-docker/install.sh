@@ -2,7 +2,7 @@
 # Boilerplate: PostgreSQL in Docker with persistent volume
 set -euo pipefail
 
-[[ "${EUID}" -eq 0 ]] && { echo "Run as a normal user with docker access, not as root."; exit 1; }
+# [[ "${EUID}" -eq 0 ]] && { echo "Run as a normal user with docker access, not as root."; exit 1; }
 
 # =============================================================================
 # CONFIG — edit defaults here or export variables before running
