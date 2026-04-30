@@ -91,18 +91,18 @@ log_section() {
 # ------------------------------------------------------------------
 VOLUMES=(
   # DB-1
-  "i-008843ef35a43c644|[QA] CRMBO-DB-1|C:|165|/dev/sda1|vol-07faf7b0f4482425b"
-  "i-008843ef35a43c644|[QA] CRMBO-DB-1|D:|1828|/dev/xvdf|vol-04954043d9325da72"
-  "i-008843ef35a43c644|[QA] CRMBO-DB-1|E:|1000|/dev/xvdg|vol-0a32cf45dd18f568b"
+  "i-xxxxxxxxxxxxxxxxx|xxxxxxxxxxxxxxxxx|C:|165|/dev/sda1|vol-xxxxxxxxxxxxxxxxx"
+  "i-xxxxxxxxxxxxxxxxx|xxxxxxxxxxxxxxxxx|D:|1828|/dev/xvdf|vol-xxxxxxxxxxxxxxxxx"
+  "i-xxxxxxxxxxxxxxxxx|xxxxxxxxxxxxxxxxx|E:|1000|/dev/xvdg|vol-xxxxxxxxxxxxxxxxx"
   # DB-2
-  "i-09bd668c255cb75ad|[QA] CRMBO-DB-2|C:|60|/dev/sda1|vol-01d29a743cee85089"
-  "i-09bd668c255cb75ad|[QA] CRMBO-DB-2|D:|1827|/dev/xvdf|vol-0b1bf3b3913e7184d"
-  "i-09bd668c255cb75ad|[QA] CRMBO-DB-2|E:|10|/dev/xvdg|vol-0193b29b5ee170d42"
+  "i-xxxxxxxxxxxxxxxxx|xxxxxxxxxxxxxxxxx|C:|60|/dev/sda1|vol-xxxxxxxxxxxxxxxxx"
+  "i-xxxxxxxxxxxxxxxxx|xxxxxxxxxxxxxxxxx|D:|1827|/dev/xvdf|vol-xxxxxxxxxxxxxxxxx"
+  "i-xxxxxxxxxxxxxxxxx|xxxxxxxxxxxxxxxxx|E:|10|/dev/xvdg|vol-xxxxxxxxxxxxxxxxx"
 )
 
 declare -A INSTANCE_NAMES
-INSTANCE_NAMES["i-008843ef35a43c644"]="[QA] CRMBO-DB-1"
-INSTANCE_NAMES["i-09bd668c255cb75ad"]="[QA] CRMBO-DB-2"
+INSTANCE_NAMES["i-xxxxxxxxxxxxxxxxx"]="xxxxxxxxxxxxxxxxx"
+INSTANCE_NAMES["i-xxxxxxxxxxxxxxxxx"]="xxxxxxxxxxxxxxxxx"
 
 # ------------------------------------------------------------------
 stop_instance() {

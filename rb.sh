@@ -26,18 +26,18 @@ done
 # CONFIG
 # ------------------------------------------------------------------
 REGION="eu-west-1"
-INSTANCE_ID="i-008843ef35a43c644"
-SERVER_NAME="[QA] CRMBO-DB-1"
+INSTANCE_ID="i-xxxxxxxxxxxxxxxxx"
+SERVER_NAME="xxxxxxxxxxxxxxxxx"
 DRY_RUN=false
-LOG_FILE="ebs-robocopy-db1-$(date -u +%Y%m%d-%H%M%S).log"
-S3_BUCKET="ebs-reports-013680824902-eu-west-1"   # <-- update this
+LOG_FILE="xxxxxxxxxxxxxxxxx-$(date -u +%Y%m%d-%H%M%S).log"
+S3_BUCKET="xxxxxxxxxxxxxxxxx"   # <-- update this
 S3_PREFIX="ebs-reduction-logs/"
-JSON_LOG_FILE="ebs-robocopy-db1-$(date -u +%Y%m%d-%H%M%S).jsonl"
+JSON_LOG_FILE="xxxxxxxxxxxxxxxxx-$(date -u +%Y%m%d-%H%M%S).jsonl"
 
 # Old volume IDs (for rollback)
-OLD_VOL_C="vol-07faf7b0f4482425b"   # 500GB  C: /dev/sda1
-OLD_VOL_D="vol-04954043d9325da72"   # 2000GB D: /dev/xvdf
-OLD_VOL_E="vol-0a32cf45dd18f568b"   # 2000GB E: /dev/xvdg
+OLD_VOL_C="vol-xxxxxxxxxxxxxxxxx"   # 500GB  C: /dev/sda1
+OLD_VOL_D="vol-xxxxxxxxxxxxxxxxx"   # 2000GB D: /dev/xvdf
+OLD_VOL_E="vol-xxxxxxxxxxxxxxxxx"   # 2000GB E: /dev/xvdg
 
 # New volume sizes
 NEW_SIZE_C=165
@@ -45,9 +45,9 @@ NEW_SIZE_D=1828
 NEW_SIZE_E=1000
 
 # Name tags — used to find existing volumes on resume
-NEW_TAG_C="reduced-CRMBO-DB1-C"
-NEW_TAG_D="reduced-CRMBO-DB1-D"
-NEW_TAG_E="reduced-CRMBO-DB1-E"
+NEW_TAG_C="reduced-xxxxxxxxxxxxxxxxx-C"
+NEW_TAG_D="reduced-xxxxxxxxxxxxxxxxx-D"
+NEW_TAG_E="reduced-xxxxxxxxxxxxxxxxx-E"
 
 # Devices for new volumes
 DEVICE_C="/dev/xvdp"
