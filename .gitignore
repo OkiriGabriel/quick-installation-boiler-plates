@@ -1,3 +1,14 @@
 .env
+.env.*
+qs
+qs-prod
+failed_hosts.txt
+logs/
+discovery-*/
+**/__pycache__/
+*.pyc
+security_findings_*.csv
+
+# Local Windows reducers (keep copies under ebs-reduction/)
 ebs.sh
 rb.sh

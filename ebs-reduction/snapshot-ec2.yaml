@@ -1,0 +1,287 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Daily EC2 EBS snapshot automation with 7-day retention.
+  Snapshots all volumes attached to the instance every day at 02:00 UTC
+  and deletes snapshots older than 7 days.
+
+Parameters:
+  InstanceIds:
+    Type: String
+    Default: "ALL"
+    Description: >
+      Comma-separated list of EC2 instance IDs to snapshot (e.g. i-0abc123,i-0def456),
+      or "ALL" to snapshot every running instance in the region.
+
+  SnapshotTime:
+    Type: String
+    Default: "cron(0 2 * * ? *)"
+    Description: >
+      EventBridge cron schedule (UTC). Default: 02:00 UTC daily.
+
+  RetentionDays:
+    Type: Number
+    Default: 7
+    MinValue: 1
+    MaxValue: 365
+    Description: Number of days to retain snapshots before deletion
+
+  SnapshotPrefix:
+    Type: String
+    Default: "auto-snapshot"
+    Description: Tag prefix used to identify snapshots managed by this stack
+
+Resources:
+
+  SnapshotLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-snapshot-lambda-role"
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: EC2SnapshotPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeInstances
+                  - ec2:DescribeVolumes
+                  - ec2:DescribeSnapshots
+                  - ec2:CreateSnapshot
+                  - ec2:CreateTags
+                  - ec2:DeleteSnapshot
+                Resource: "*"
+              - Effect: Allow
+                Action:
+                  - kms:CreateGrant
+                  - kms:Decrypt
+                  - kms:DescribeKey
+                  - kms:GenerateDataKeyWithoutPlaintext
+                  - kms:ReEncrypt*
+                Resource: "*"
+
+  # ─── Lambda: Create Snapshots ───────────────────────────────────────────────
+
+  CreateSnapshotFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-create-snapshot"
+      Description: Snapshots all EBS volumes attached to one or more EC2 instances
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt SnapshotLambdaRole.Arn
+      Timeout: 300
+      Environment:
+        Variables:
+          INSTANCE_IDS: !Ref InstanceIds
+          SNAPSHOT_PREFIX: !Ref SnapshotPrefix
+      Code:
+        ZipFile: |
+          import boto3
+          import os
+          from datetime import datetime, timezone
+
+          ec2 = boto3.client('ec2')
+
+          def get_instance_ids():
+              raw = os.environ['INSTANCE_IDS'].strip()
+              if raw.upper() == 'ALL':
+                  # Discover all running instances in the region
+                  paginator = ec2.get_paginator('describe_instances')
+                  ids = []
+                  for page in paginator.paginate(
+                      Filters=[{'Name': 'instance-state-name', 'Values': ['running']}]
+                  ):
+                      for r in page['Reservations']:
+                          for i in r['Instances']:
+                              ids.append(i['InstanceId'])
+                  return ids
+              return [iid.strip() for iid in raw.split(',') if iid.strip()]
+
+          def handler(event, context):
+              prefix = os.environ['SNAPSHOT_PREFIX']
+              timestamp = datetime.now(timezone.utc).strftime('%Y-%m-%d-%H%M')
+              instance_ids = get_instance_ids()
+
+              if not instance_ids:
+                  print("No instances found to snapshot.")
+                  return {'snapshots': []}
+
+              print(f"Snapshotting {len(instance_ids)} instance(s): {instance_ids}")
+              created = []
+
+              for instance_id in instance_ids:
+                  resp = ec2.describe_instances(InstanceIds=[instance_id])
+                  volumes = [
+                      bdm['Ebs']['VolumeId']
+                      for r in resp['Reservations']
+                      for i in r['Instances']
+                      for bdm in i.get('BlockDeviceMappings', [])
+                      if 'Ebs' in bdm
+                  ]
+
+                  if not volumes:
+                      print(f"No EBS volumes found for instance {instance_id}, skipping.")
+                      continue
+
+                  for vol_id in volumes:
+                      description = f"{prefix} | {instance_id} | {vol_id} | {timestamp}"
+                      print(f"Creating snapshot for {instance_id} / {vol_id}...")
+                      snap = ec2.create_snapshot(
+                          VolumeId=vol_id,
+                          Description=description,
+                      )
+                      snap_id = snap['SnapshotId']
+                      ec2.create_tags(Resources=[snap_id], Tags=[
+                          {'Key': 'Name',          'Value': f"{prefix}-{instance_id}-{vol_id}-{timestamp}"},
+                          {'Key': 'CreatedBy',     'Value': prefix},
+                          {'Key': 'InstanceId',    'Value': instance_id},
+                          {'Key': 'VolumeId',      'Value': vol_id},
+                          {'Key': 'CreatedAt',     'Value': timestamp},
+                      ])
+                      print(f"Created snapshot {snap_id} for volume {vol_id}")
+                      created.append({'snapshotId': snap_id, 'volumeId': vol_id, 'instanceId': instance_id})
+
+              print(f"Done. Created {len(created)} snapshot(s).")
+              return {'snapshots': created}
+
+  # ─── Lambda: Delete Old Snapshots ───────────────────────────────────────────
+
+  DeleteOldSnapshotsFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-delete-old-snapshots"
+      Description: Deletes EBS snapshots older than the retention period
+      Runtime: python3.12
+      Handler: index.handler
+      Role: !GetAtt SnapshotLambdaRole.Arn
+      Timeout: 300
+      Environment:
+        Variables:
+          INSTANCE_IDS: !Ref InstanceIds
+          SNAPSHOT_PREFIX: !Ref SnapshotPrefix
+          RETENTION_DAYS: !Sub "${RetentionDays}"
+      Code:
+        ZipFile: |
+          import boto3
+          import os
+          from datetime import datetime, timezone, timedelta
+
+          ec2 = boto3.client('ec2')
+
+          def handler(event, context):
+              raw = os.environ['INSTANCE_IDS'].strip()
+              prefix = os.environ['SNAPSHOT_PREFIX']
+              retention_days = int(os.environ['RETENTION_DAYS'])
+              cutoff = datetime.now(timezone.utc) - timedelta(days=retention_days)
+              all_instances = raw.upper() == 'ALL'
+
+              if all_instances:
+                  instance_filter_values = None
+                  print(f"Deleting snapshots for ALL instances older than {retention_days} days (before {cutoff.date()})")
+              else:
+                  instance_filter_values = [iid.strip() for iid in raw.split(',') if iid.strip()]
+                  print(f"Deleting snapshots for instances {instance_filter_values} older than {retention_days} days (before {cutoff.date()})")
+
+              paginator = ec2.get_paginator('describe_snapshots')
+              filters = [{'Name': 'tag:CreatedBy', 'Values': [prefix]}]
+              if not all_instances:
+                  filters.append({'Name': 'tag:InstanceId', 'Values': instance_filter_values})
+
+              deleted = []
+              for page in paginator.paginate(OwnerIds=['self'], Filters=filters):
+                  for snap in page['Snapshots']:
+                      snap_id = snap['SnapshotId']
+                      started = snap['StartTime']
+                      if started < cutoff:
+                          print(f"Deleting {snap_id} (created {started.date()})")
+                          try:
+                              ec2.delete_snapshot(SnapshotId=snap_id)
+                              deleted.append(snap_id)
+                          except Exception as e:
+                              print(f"Could not delete {snap_id}: {e}")
+
+              print(f"Done. Deleted {len(deleted)} snapshot(s).")
+              return {'deleted': deleted, 'deletedCount': len(deleted)}
+
+  CreateSnapshotRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${AWS::StackName}-daily-create-snapshot"
+      Description: !Sub "Daily EBS snapshot — instances: ${InstanceIds}"
+      ScheduleExpression: !Ref SnapshotTime
+      State: ENABLED
+      Targets:
+        - Id: CreateSnapshotTarget
+          Arn: !GetAtt CreateSnapshotFunction.Arn
+
+  DeleteOldSnapshotsRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${AWS::StackName}-daily-delete-old-snapshots"
+      Description: !Sub "Daily cleanup of old EBS snapshots — instances: ${InstanceIds}"
+      ScheduleExpression: !Ref SnapshotTime
+      State: ENABLED
+      Targets:
+        - Id: DeleteOldSnapshotsTarget
+          Arn: !GetAtt DeleteOldSnapshotsFunction.Arn
+
+  # ─── Lambda Permissions ──────────────────────────────────────────────────────
+
+  CreateSnapshotPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt CreateSnapshotFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt CreateSnapshotRule.Arn
+
+  DeleteOldSnapshotsPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt DeleteOldSnapshotsFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt DeleteOldSnapshotsRule.Arn
+
+  # ─── CloudWatch Log Groups ───────────────────────────────────────────────────
+
+  CreateSnapshotLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${CreateSnapshotFunction}"
+      RetentionInDays: 30
+
+  DeleteOldSnapshotsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${DeleteOldSnapshotsFunction}"
+      RetentionInDays: 30
+
+# ─── Outputs ──────────────────────────────────────────────────────────────────
+
+Outputs:
+
+  CreateSnapshotFunctionArn:
+    Description: ARN of the snapshot creation Lambda
+    Value: !GetAtt CreateSnapshotFunction.Arn
+
+  DeleteOldSnapshotsFunctionArn:
+    Description: ARN of the snapshot cleanup Lambda
+    Value: !GetAtt DeleteOldSnapshotsFunction.Arn
+
+  SnapshotSchedule:
+    Description: Snapshot schedule (UTC)
+    Value: !Ref SnapshotTime
+
+  RetentionPolicy:
+    Description: Snapshots older than this many days are deleted
+    Value: !Sub "${RetentionDays} days"

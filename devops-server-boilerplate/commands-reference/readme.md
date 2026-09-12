@@ -262,16 +262,16 @@ sudo apt install -y certbot python3-certbot-nginx
 
 ### Create Nginx Config
 ```bash
-sudo nano /etc/nginx/sites-available/dev.kara-kata.com
+sudo nano /etc/nginx/sites-available/app.example.com
 ```
 
 ```nginx
 server {
     listen 80;
-    server_name dev.kara-kata.com;
+    server_name app.example.com;
 
     location / {
-        proxy_pass http://localhost:3000;
+        proxy_pass http://localhost:3001;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection 'upgrade';
@@ -286,14 +286,14 @@ server {
 
 ### Enable Site & Reload
 ```bash
-sudo ln -s /etc/nginx/sites-available/dev.kara-kata.com /etc/nginx/sites-enabled/
+sudo ln -s /etc/nginx/sites-available/app.example.com /etc/nginx/sites-enabled/
 sudo nginx -t
 sudo systemctl reload nginx
 ```
 
 ### Issue SSL Certificate
 ```bash
-sudo certbot --nginx -d dev.kara-kata.com
+sudo certbot --nginx -d app.example.com
 ```
 
 ### Verify Auto-Renewal
@@ -330,7 +330,7 @@ MYSQL_ROOT_PASSWORD="mysecurerootpassword"
 MYSQL_DATABASE="mydbname"
 MYSQL_USER="myuser"
 MYSQL_PASSWORD="mysecurepassword"
-MYSQL_HOST="10.0.2.194"
+MYSQL_HOST="10.0.0.10"
 MYSQL_PORT="3306"
 ```
 
@@ -343,7 +343,7 @@ aws secretsmanager create-secret \
     "MYSQL_DATABASE":"mydbname",
     "MYSQL_USER":"myuser",
     "MYSQL_PASSWORD":"mysecurepassword",
-    "MYSQL_HOST":"10.0.2.194",
+    "MYSQL_HOST":"10.0.0.10",
     "MYSQL_PORT":"3306"
   }'
 

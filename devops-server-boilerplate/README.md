@@ -1,5 +1,7 @@
 # DevOps server boilerplate
 
+Repo index: [`../README.md`](../README.md). EBS reduction: [`../ebs-reduction/README.md`](../ebs-reduction/README.md).
+
 For **Windows** workstations/agents (winget + PowerShell), see **[`../devops-windows-boilerplate`](../devops-windows-boilerplate/README.md)**.
 
 Minimal Ubuntu/Debian-oriented `install.sh` scripts for common server software. Commands and package sources follow **current upstream docs** where possible (Docker apt `docker.sources`, NodeSource LTS, HashiCorp apt, GitHub “latest” for kubectl and restic).

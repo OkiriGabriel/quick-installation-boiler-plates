@@ -1,0 +1,772 @@
+
+- name: Check EBS Disk Usage (Linux)
+  hosts: "{{ ebs_host_limit | default(target_host | default('all', true), true) }}"
+  gather_facts: false
+  become: false
+  ignore_unreachable: true
+  vars:
+    ansible_python_interpreter: auto_silent
+    ansible_ssh_extra_args: "-o StrictHostKeyChecking=no"
+    # ── Recommendation thresholds (tune as needed) ──────────────────────────
+    min_recommended_gb: 10           # Never recommend below this size
+    headroom_pct: 20                 # % free space to keep after resize
+    worth_reducing_threshold_pct: 20 # Only flag YES if saving >= this %
+    # ── S3 / AWS ─────────────────────────────────────────────────────────────
+    s3_bucket:  "your-ebs-reports-bucket"
+    s3_prefix:  "ebs-reports"
+    aws_region: "eu-west-1"
+
+  tasks:
+
+    # =========================================================================
+    # CONTROLLER SETUP — runs once
+    # =========================================================================
+
+    - name: Set job-scoped file paths
+      ansible.builtin.set_fact:
+        ebs_success_csv: "/tmp/linux_ebs_{{ tower_job_id | default('local') }}_usage_report.csv"
+        ebs_failed_csv:  "/tmp/linux_ebs_{{ tower_job_id | default('local') }}_failed_hosts.csv"
+        ebs_json_file:   "/tmp/linux_ebs_{{ tower_job_id | default('local') }}_usage_report.json"
+        ebs_summary_txt: "/tmp/linux_ebs_{{ tower_job_id | default('local') }}_summary_report.txt"
+
+    - name: Clear old output files (run once)
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ ebs_success_csv }}"
+        - "{{ ebs_failed_csv }}"
+        - "{{ ebs_json_file }}"
+        - "{{ ebs_json_file }}.rows"
+        - "{{ ebs_summary_txt }}"
+      delegate_to: localhost
+      run_once: true
+      ignore_errors: true
+
+    # =========================================================================
+    # INSTANCE IDENTITY — AWS API (no SSH needed)
+    # =========================================================================
+
+    - name: Copy EC2 tags to ec2_tags
+      ansible.builtin.set_fact:
+        ec2_tags: "{{ tags | default({}, true) }}"
+
+    - name: Detect OS type from AWS tags (same logic as original)
+      ansible.builtin.set_fact:
+        detected_os: >-
+          {%- if ec2_tags.OS is defined and ec2_tags.OS | lower in ['ubuntu', 'debian'] -%}
+            ubuntu
+          {%- elif ec2_tags.OS is defined and ec2_tags.OS | lower in ['amazon', 'amzn', 'rhel', 'centos'] -%}
+            amazon
+          {%- elif ec2_tags.os is defined and ec2_tags.os | lower in ['ubuntu', 'debian'] -%}
+            ubuntu
+          {%- elif ec2_tags.os is defined and ec2_tags.os | lower in ['amazon', 'amzn', 'rhel', 'centos'] -%}
+            amazon
+          {%- elif 'ubuntu' in (ec2_tags.Name | default('') | lower) or 'debian' in (ec2_tags.Name | default('') | lower) -%}
+            ubuntu
+          {%- elif 'amazon' in (ec2_tags.Name | default('') | lower) or 'amzn' in (ec2_tags.Name | default('') | lower) or 'rhel' in (ec2_tags.Name | default('') | lower) or 'centos' in (ec2_tags.Name | default('') | lower) -%}
+            amazon
+          {%- else -%}
+            linux
+          {%- endif -%}
+
+    - name: Check EC2 instance state via AWS API
+      amazon.aws.ec2_instance_info:
+        filters:
+          "private-ip-address": "{{ ansible_host | default(inventory_hostname) }}"
+        region: "{{ aws_region }}"
+      register: ec2_info
+      delegate_to: localhost
+      ignore_errors: true
+
+    - name: Set instance identity and collection method flags
+      ansible.builtin.set_fact:
+        instance_id:    "{{ ec2_info.instances[0].instance_id                 | default('') }}"
+        instance_type:  "{{ ec2_info.instances[0].instance_type               | default('unknown') }}"
+        instance_az:    "{{ ec2_info.instances[0].placement.availability_zone | default('unknown') }}"
+        instance_state: "{{ ec2_info.instances[0].state.name                  | default('unknown') }}"
+        server_name:    "{{ ec2_tags.Name | default(inventory_hostname) }}"
+        is_k8s_node:    "{{ ec2_tags.Customer | default('') | lower == 'rnd-k8s' }}"
+        # use_ebs_api = true for stopped instances OR K8s nodes
+        use_ebs_api: >-
+          {{
+            (ec2_info.instances[0].state.name | default('unknown')) != 'running'
+            or
+            (ec2_tags.Customer | default('') | lower) == 'rnd-k8s'
+          }}
+
+    - name: Debug connection and routing
+      ansible.builtin.debug:
+        msg:
+          - "ansible_user   : {{ ansible_user | default('NOT SET') }}"
+          - "ansible_host   : {{ ansible_host | default(inventory_hostname) }}"
+          - "instance_id    : {{ instance_id }}"
+          - "instance_type  : {{ instance_type }}"
+          - "instance_az    : {{ instance_az }}"
+          - "instance_state : {{ instance_state }}"
+          - "detected_os    : {{ detected_os }}"
+          - "is_k8s_node    : {{ is_k8s_node }}"
+          - "use_ebs_api    : {{ use_ebs_api }}"
+          - "ec2_tags       : {{ ec2_tags }}"
+
+    # =========================================================================
+    # PATH A — EBS API (stopped instances + K8s nodes)
+    # No SSH needed — AWS API gives volume size only; OS metrics are N/A
+    # =========================================================================
+
+    - name: Get EBS volumes via AWS API (stopped or K8s)
+      amazon.aws.ec2_vol_info:
+        filters:
+          "attachment.instance-id": "{{ instance_id }}"
+        region: "{{ aws_region }}"
+      register: ebs_vol_info
+      delegate_to: localhost
+      when:
+        - use_ebs_api | bool
+        - instance_id != ''
+      ignore_errors: true
+
+    - name: Log EBS API failure to failed CSV
+      ansible.builtin.lineinfile:
+        path: "{{ ebs_failed_csv }}"
+        line: "{{ inventory_hostname }},{{ ansible_host | default(inventory_hostname) }},{{ server_name }},{{ detected_os }},{{ instance_type }},{{ instance_az }},EBS_API_FAILED,{{ (ebs_vol_info.msg | default('ec2_vol_info failed')) | regex_replace(',', ';') | truncate(400) }}"
+        create: true
+      delegate_to: localhost
+      when:
+        - use_ebs_api | bool
+        - ebs_vol_info is defined
+        - ebs_vol_info.failed | default(false)
+      ignore_errors: true
+
+    - name: Build CSV + JSON rows from EBS API (stopped or K8s)
+      ansible.builtin.set_fact:
+        csv_rows:  "{{ _result.csv }}"
+        json_rows: "{{ _result.json }}"
+      vars:
+        _result: >-
+          {%- set csv  = [] -%}
+          {%- set json = [] -%}
+          {%- set vols = ebs_vol_info.volumes | default([]) -%}
+          {%- for vol in vols -%}
+            {%- set _att     = vol.attachments | default(vol.attachment_set | default([])) -%}
+            {%- set device   = _att[0].device | default(_att[0].Device | default('unattached')) if _att | length > 0 else 'unattached' -%}
+            {%- set vol_id   = vol.id | default(vol.volume_id | default('unknown')) -%}
+            {%- set vol_type = vol.volume_type | default('unknown') -%}
+            {%- set size_gb  = vol.size | int -%}
+            {%- set vol_role = 'root' if '/dev/xvda' in device or '/dev/sda' in device else 'data' -%}
+            {%- set size_bytes = size_gb * 1073741824 -%}
+            {%- set above_2t = 'YES' if size_bytes >= 2199023255552 else 'NO' -%}
+            {%- set rec_gb   = [((size_gb * 0.8) | round(0,'ceil') | int), min_recommended_gb] | max -%}
+            {%- set row = instance_id + ','
+                        + server_name + ','
+                        + (ansible_host | default(inventory_hostname)) + ','
+                        + instance_type + ','
+                        + instance_az + ','
+                        + 'N/A,'
+                        + vol_id + ','
+                        + vol_type + ','
+                        + vol_role + ','
+                        + 'N/A,'
+                        + device + ','
+                        + 'N/A,'
+                        + size_gb | string + ','
+                        + 'N/A,'
+                        + 'N/A,'
+                        + 'N/A,'
+                        + rec_gb | string + ','
+                        + 'N/A,'
+                        + 'N/A,'
+                        + 'NO,'
+                        + 'Instance not running - SSH data unavailable,'
+                        + 'N/A,'
+                        + 'N/A,'
+                        + 'N/A,'
+                        + '' -%}
+            {%- set _ = csv.append(row) -%}
+            {%- set _ = json.append({
+                  'instance_id':             instance_id,
+                  'server_name':             server_name,
+                  'private_ip':              ansible_host | default(inventory_hostname),
+                  'instance_type':           instance_type,
+                  'az':                      instance_az,
+                  'os_version':              'N/A',
+                  'volume_id':               vol_id,
+                  'volume_type':             vol_type,
+                  'volume_role':             vol_role,
+                  'mount_point':             'N/A',
+                  'device':                  device,
+                  'filesystem':              'N/A',
+                  'current_size_gb':         size_gb,
+                  'used_gb':                 'N/A',
+                  'available_gb':            'N/A',
+                  'used_pct':                'N/A',
+                  'recommended_new_size_gb': rec_gb,
+                  'saving_gb':               'N/A',
+                  'saving_pct':              'N/A',
+                  'worth_reducing':          'NO',
+                  'recommendation':          'Instance not running - SSH data unavailable',
+                  'running_services':        'N/A',
+                  'docker_running':          'N/A',
+                  'open_ports':              'N/A',
+                  'error':                   ''
+            }) -%}
+          {%- endfor -%}
+          {{ {'csv': csv, 'json': json} }}
+      when:
+        - use_ebs_api | bool
+        - ebs_vol_info is defined
+        - not (ebs_vol_info.failed | default(false))
+        - ebs_vol_info.volumes | default([]) | length > 0
+
+    - name: Write EBS API CSV rows to controller
+      ansible.builtin.lineinfile:
+        path: "{{ ebs_success_csv }}"
+        line: "{{ item }}"
+        create: true
+      delegate_to: localhost
+      become: false
+      loop: "{{ csv_rows | default([]) }}"
+      when:
+        - use_ebs_api | bool
+        - csv_rows is defined
+        - csv_rows | length > 0
+
+    - name: Write EBS API JSON rows to accumulator
+      ansible.builtin.lineinfile:
+        path: "{{ ebs_json_file }}.rows"
+        line: "{{ item | to_json }}"
+        create: true
+      delegate_to: localhost
+      loop: "{{ json_rows | default([]) }}"
+      when:
+        - use_ebs_api | bool
+        - json_rows is defined
+        - json_rows | length > 0
+
+    - name: Skip SSH tasks for stopped or K8s hosts
+      ansible.builtin.meta: end_host
+      when: use_ebs_api | bool
+
+    # =========================================================================
+    # PATH B — SSH via raw (running non-K8s Linux servers)
+    # Uses ansible.builtin.raw throughout — NO python3 required on host
+    # =========================================================================
+
+    # ── Disk usage ────────────────────────────────────────────────────────────
+
+    - name: Get disk usage — bytes (for numeric calculations)
+      ansible.builtin.raw: |
+        df --block-size=1 --output=source,fstype,size,used,avail,pcent,target 2>/dev/null | tail -n +2 | \
+        grep -v '^tmpfs' | grep -v '^devtmpfs' | grep -v '^overlay' | \
+        grep -v '^/dev/loop' | grep -v '^efivarfs'
+      register: df_bytes
+      become: false
+      ignore_errors: true
+      ignore_unreachable: true
+
+    - name: Get disk usage — human readable (for display)
+      ansible.builtin.raw: |
+        df -h --output=source,fstype,size,used,avail,pcent,target 2>/dev/null | tail -n +2 | \
+        grep -v '^tmpfs' | grep -v '^devtmpfs' | grep -v '^overlay' | \
+        grep -v '^/dev/loop' | grep -v '^efivarfs'
+      register: df_human
+      become: false
+      ignore_errors: true
+      ignore_unreachable: true
+
+    - name: Log df failure to failed CSV
+      ansible.builtin.lineinfile:
+        path: "{{ ebs_failed_csv }}"
+        line: "{{ inventory_hostname }},{{ ansible_host | default(inventory_hostname) }},{{ server_name }},{{ detected_os }},{{ instance_type }},{{ instance_az }},DISK_DF_FAILED,{{ (df_bytes.msg | default(df_bytes.stderr | default(''))) | regex_replace(',', ';') | truncate(400) }}"
+        create: true
+      delegate_to: localhost
+      become: false
+      when:
+        - df_bytes is defined
+        - not (df_bytes.skipped | default(false))
+        - (df_bytes.unreachable | default(false)) or (df_bytes.failed | default(false)) or (df_bytes.rc is defined and df_bytes.rc != 0)
+      ignore_errors: true
+
+    # ── OS version ────────────────────────────────────────────────────────────
+
+    - name: Get OS version from /etc/os-release
+      ansible.builtin.raw: |
+        grep PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2 | tr -d '"' || echo 'unknown'
+      register: os_release_raw
+      become: false
+      ignore_errors: true
+      ignore_unreachable: true
+
+    - name: Set OS version fact
+      ansible.builtin.set_fact:
+        os_version: "{{ os_release_raw.stdout_lines[0] | default('unknown') | trim }}"
+      when:
+        - os_release_raw is defined
+        - not (os_release_raw.skipped | default(false))
+        - not (os_release_raw.unreachable | default(false))
+
+    - name: Fallback OS version
+      ansible.builtin.set_fact:
+        os_version: "unknown"
+      when: os_version is not defined
+
+    # ── Running services ──────────────────────────────────────────────────────
+
+    - name: Get running systemd services
+      ansible.builtin.raw: |
+        systemctl list-units --type=service --state=running --no-pager --no-legend --plain 2>/dev/null | \
+        awk '{print $1}' | sed 's/\.service$//' | tr '\n' '|' | sed 's/|$//' || echo 'unavailable'
+      register: services_raw
+      become: false
+      ignore_errors: true
+      ignore_unreachable: true
+
+    - name: Set running services fact
+      ansible.builtin.set_fact:
+        running_services: "{{ services_raw.stdout_lines[0] | default('unavailable') | trim }}"
+      when:
+        - services_raw is defined
+        - not (services_raw.skipped | default(false))
+        - not (services_raw.unreachable | default(false))
+
+    - name: Fallback running services
+      ansible.builtin.set_fact:
+        running_services: "unavailable"
+      when: running_services is not defined
+
+    # ── Docker ────────────────────────────────────────────────────────────────
+
+    - name: Check Docker status and list containers
+      ansible.builtin.raw: |
+        if systemctl is-active docker >/dev/null 2>&1; then
+          COUNT=$(docker ps --format '{{.Names}}' 2>/dev/null | wc -l | tr -d ' ')
+          NAMES=$(docker ps --format '{{.Names}}' 2>/dev/null | tr '\n' '|' | sed 's/|$//')
+          echo "YES (${COUNT} containers: ${NAMES:-none})"
+        else
+          echo "NO"
+        fi
+      register: docker_raw
+      become: false
+      ignore_errors: true
+      ignore_unreachable: true
+
+    - name: Set docker fact
+      ansible.builtin.set_fact:
+        docker_running: "{{ docker_raw.stdout_lines[0] | default('NO') | trim }}"
+      when:
+        - docker_raw is defined
+        - not (docker_raw.skipped | default(false))
+        - not (docker_raw.unreachable | default(false))
+
+    - name: Fallback docker fact
+      ansible.builtin.set_fact:
+        docker_running: "unavailable"
+      when: docker_running is not defined
+
+    # ── Open ports ────────────────────────────────────────────────────────────
+
+    - name: Get listening ports
+      ansible.builtin.raw: |
+        ss -tlunp 2>/dev/null | awk 'NR>1 {split($5,a,":"); p=a[length(a)]; if(p~/^[0-9]+$/ && p+0>0) print p+0}' | \
+        sort -un | tr '\n' '|' | sed 's/|$//' || \
+        netstat -tlunp 2>/dev/null | awk 'NR>2 {split($4,a,":"); p=a[length(a)]; if(p~/^[0-9]+$/) print p}' | \
+        sort -un | tr '\n' '|' | sed 's/|$//' || echo 'unavailable'
+      register: ports_raw
+      become: false
+      ignore_errors: true
+      ignore_unreachable: true
+
+    - name: Set open ports fact
+      ansible.builtin.set_fact:
+        open_ports: "{{ ports_raw.stdout_lines[0] | default('unavailable') | trim }}"
+      when:
+        - ports_raw is defined
+        - not (ports_raw.skipped | default(false))
+        - not (ports_raw.unreachable | default(false))
+
+    - name: Fallback open ports
+      ansible.builtin.set_fact:
+        open_ports: "unavailable"
+      when: open_ports is not defined
+
+    # ── EBS volume details from AWS API (for vol IDs + types) ─────────────────
+
+    - name: Fetch EBS volume details from AWS API
+      amazon.aws.ec2_vol_info:
+        filters:
+          "attachment.instance-id": "{{ instance_id }}"
+        region: "{{ aws_region }}"
+      register: ebs_vol_info_ssh
+      delegate_to: localhost
+      ignore_errors: true
+      when: instance_id != ''
+
+    # ── Calculate totals ──────────────────────────────────────────────────────
+
+    - name: Calculate total disk size across all volumes
+      ansible.builtin.set_fact:
+        total_disk_bytes: >-
+          {{
+            df_bytes.stdout_lines | default([])
+            | map('split')
+            | map(attribute=2)
+            | map('int')
+            | sum
+          }}
+      when:
+        - df_bytes is defined
+        - df_bytes is not skipped
+        - not (df_bytes.unreachable | default(false))
+        - df_bytes.rc is defined
+        - df_bytes.rc == 0
+        - df_bytes.stdout_lines | length > 0
+
+    - name: Convert total bytes to human readable
+      ansible.builtin.set_fact:
+        total_disk_human: >-
+          {%- set total = total_disk_bytes | int -%}
+          {%- if total >= 1099511627776 -%}{{ (total / 1099511627776) | round(1) }}T
+          {%- elif total >= 1073741824 -%}{{ (total / 1073741824) | round(1) }}G
+          {%- elif total >= 1048576 -%}{{ (total / 1048576) | round(1) }}M
+          {%- else -%}{{ total }}B{%- endif -%}
+      when: total_disk_bytes is defined
+
+    # ── Build per-host CSV + JSON rows ────────────────────────────────────────
+
+    - name: Build CSV and JSON rows for Linux host
+      ansible.builtin.set_fact:
+        csv_rows:  "{{ _result.csv }}"
+        json_rows: "{{ _result.json }}"
+      vars:
+        _ebs_vols: "{{ ebs_vol_info_ssh.volumes | default([]) }}"
+        _result: >-
+          {%- set csv  = [] -%}
+          {%- set json = [] -%}
+          {%- set skip_fs = ['tmpfs','devtmpfs','overlay','squashfs','efivarfs','nfs','nfs4','cifs','fuse.s3fs'] -%}
+
+          {%- for h_line in (df_human.stdout_lines | default([])) -%}
+            {%- set hp = h_line.split() -%}
+            {%- if hp | length >= 7 -%}
+            {%- set dev_src    = hp[0] -%}
+            {%- set fs_type    = hp[1] | lower -%}
+            {%- set use_pct    = hp[5] -%}
+            {%- set mountpoint = hp[6] -%}
+
+            {%- if fs_type not in skip_fs and not dev_src.startswith('/dev/loop') -%}
+
+            {# Match byte-level row for numeric calculations #}
+            {%- set matched_b   = (df_bytes.stdout_lines | default([])) | select('search', dev_src | regex_escape) | list -%}
+            {%- set bp          = matched_b[0].split() if matched_b | length > 0 else [] -%}
+            {%- set size_bytes  = bp[2] | int if bp | length >= 7 else 0 -%}
+            {%- set used_bytes  = bp[3] | int if bp | length >= 7 else 0 -%}
+            {%- set avail_bytes = bp[4] | int if bp | length >= 7 else 0 -%}
+            {%- set used_pct_n  = use_pct | replace('%','') | int -%}
+
+            {# Convert to GB (rounded to 1dp) #}
+            {%- set size_gb  = (size_bytes  / 1073741824) | round(1) -%}
+            {%- set used_gb  = (used_bytes  / 1073741824) | round(1) -%}
+            {%- set avail_gb = (avail_bytes / 1073741824) | round(1) -%}
+
+            {# Recommendation logic #}
+            {%- set rec_raw    = (used_gb * (1 + headroom_pct / 100)) | round(0,'ceil') | int -%}
+            {%- set rec_gb     = [rec_raw, min_recommended_gb] | max -%}
+            {%- set saving_gb  = ([size_gb | round(0,'ceil') | int - rec_gb, 0] | max) -%}
+            {%- set saving_pct = ((saving_gb / size_gb) * 100) | round(1) if size_gb > 0 else 0 -%}
+            {%- set worth_it   = 'YES' if saving_pct >= worth_reducing_threshold_pct and saving_gb >= 1 else 'NO' -%}
+
+            {%- set vol_role = 'root' if mountpoint == '/' else 'data' -%}
+
+            {# Match AWS vol ID + type by device name #}
+            {%- set vol_id       = 'unknown' -%}
+            {%- set vol_type_aws = 'unknown' -%}
+            {%- for v in _ebs_vols -%}
+              {%- set _att = v.attachments | default(v.attachment_set | default([])) -%}
+              {%- if _att | length > 0 -%}
+                {%- set att_dev = _att[0].device | default(_att[0].Device | default('')) -%}
+                {%- if att_dev in dev_src or dev_src in att_dev
+                      or (att_dev | replace('/dev/xvd','/dev/sd')) == dev_src
+                      or dev_src == (att_dev | replace('/dev/sd','/dev/xvd')) -%}
+                  {%- set vol_id       = v.id | default(v.volume_id | default('unknown')) -%}
+                  {%- set vol_type_aws = v.volume_type | default('unknown') -%}
+                {%- endif -%}
+              {%- endif -%}
+            {%- endfor -%}
+
+            {# Smart unit formatter: show TB when >= 1024 GB, else GB #}
+            {%- set _sfmt  = ((size_gb   / 1024) | round(1) | string) + 'TB' if size_gb   >= 1024 else (size_gb   | string) + 'GB' -%}
+            {%- set _rfmt  = ((rec_gb    / 1024) | round(1) | string) + 'TB' if rec_gb    >= 1024 else (rec_gb    | string) + 'GB' -%}
+            {%- set _svfmt = ((saving_gb / 1024) | round(1) | string) + 'TB' if saving_gb >= 1024 else (saving_gb | string) + 'GB' -%}
+
+            {# Recommendation text #}
+            {%- if worth_it == 'YES' -%}
+              {%- set rec_text = 'Reduce from ' + _sfmt + ' to ' + _rfmt + ' (save ' + _svfmt + ' / ' + (saving_pct | string) + '%)' -%}
+            {%- elif used_pct_n >= 85 -%}
+              {%- set rec_text = 'High usage - consider expanding' -%}
+            {%- else -%}
+              {%- set rec_text = 'No action needed' -%}
+            {%- endif -%}
+
+            {# Sanitise free-text — replace commas so CSV stays valid #}
+            {%- set os_safe    = (os_version      | default('unknown'))     | replace(',',';') | trim -%}
+            {%- set svc_safe   = (running_services | default('unavailable')) | replace(',','|') | trim -%}
+            {%- set dock_safe  = (docker_running   | default('NO'))          | replace(',','|') | trim -%}
+            {%- set ports_safe = (open_ports       | default('unavailable')) | replace(',','|') | trim -%}
+
+            {%- set row = instance_id + ','
+                        + server_name + ','
+                        + (ansible_host | default(inventory_hostname)) + ','
+                        + instance_type + ','
+                        + instance_az + ','
+                        + os_safe + ','
+                        + vol_id + ','
+                        + vol_type_aws + ','
+                        + vol_role + ','
+                        + mountpoint + ','
+                        + dev_src + ','
+                        + fs_type + ','
+                        + size_gb | string + ','
+                        + used_gb | string + ','
+                        + avail_gb | string + ','
+                        + use_pct + ','
+                        + rec_gb | string + ','
+                        + saving_gb | string + ','
+                        + saving_pct | string + ','
+                        + worth_it + ','
+                        + '"' + rec_text + '",'
+                        + '"' + svc_safe + '",'
+                        + '"' + dock_safe + '",'
+                        + '"' + ports_safe + '",'
+                        + '' -%}
+            {%- set _ = csv.append(row) -%}
+
+            {%- set _ = json.append({
+                  'instance_id':             instance_id,
+                  'server_name':             server_name,
+                  'private_ip':              ansible_host | default(inventory_hostname),
+                  'instance_type':           instance_type,
+                  'az':                      instance_az,
+                  'os_version':              os_version | default('unknown'),
+                  'volume_id':               vol_id,
+                  'volume_type':             vol_type_aws,
+                  'volume_role':             vol_role,
+                  'mount_point':             mountpoint,
+                  'device':                  dev_src,
+                  'filesystem':              fs_type,
+                  'current_size_gb':         size_gb,
+                  'used_gb':                 used_gb,
+                  'available_gb':            avail_gb,
+                  'used_pct':                use_pct,
+                  'recommended_new_size_gb': rec_gb,
+                  'saving_gb':               saving_gb,
+                  'saving_pct':              saving_pct,
+                  'worth_reducing':          worth_it,
+                  'recommendation':          rec_text,
+                  'running_services':        running_services | default('unavailable'),
+                  'docker_running':          docker_running | default('NO'),
+                  'open_ports':              open_ports | default('unavailable'),
+                  'error':                   ''
+            }) -%}
+            {%- endif -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ {'csv': csv, 'json': json} }}
+      when:
+        - df_human is defined
+        - df_human is not skipped
+        - not (df_human.unreachable | default(false))
+        - df_human.rc is defined
+        - df_human.rc == 0
+        - df_human.stdout_lines | length > 0
+
+    # ── Write per-host rows to controller ─────────────────────────────────────
+
+    - name: Write successful CSV rows to controller
+      ansible.builtin.lineinfile:
+        path: "{{ ebs_success_csv }}"
+        line: "{{ item }}"
+        create: true
+      delegate_to: localhost
+      become: false
+      loop: "{{ csv_rows | default([]) }}"
+      when: csv_rows is defined and csv_rows | length > 0
+
+    - name: Append JSON rows to accumulator file
+      ansible.builtin.lineinfile:
+        path: "{{ ebs_json_file }}.rows"
+        line: "{{ item | to_json }}"
+        create: true
+      delegate_to: localhost
+      loop: "{{ json_rows | default([]) }}"
+      when: json_rows is defined and json_rows | length > 0
+
+    # =========================================================================
+    # FINALISE — runs once after all hosts complete
+    # =========================================================================
+
+    - name: Ensure success CSV header at top
+      ansible.builtin.lineinfile:
+        path: "{{ ebs_success_csv }}"
+        insertbefore: BOF
+        line: "instance_id,server_name,private_ip,instance_type,az,os_version,volume_id,volume_type,volume_role,mount_point,device,filesystem,current_size_gb,used_gb,available_gb,used_pct,recommended_new_size_gb,saving_gb,saving_pct,worth_reducing,recommendation,running_services,docker_running,open_ports,error"
+        create: true
+      delegate_to: localhost
+      run_once: true
+
+    - name: Ensure failed CSV header at top
+      ansible.builtin.lineinfile:
+        path: "{{ ebs_failed_csv }}"
+        insertbefore: BOF
+        line: "hostname,ip,ec2_name,detected_os,instance_type,az,error_type,error_message"
+        create: true
+      delegate_to: localhost
+      run_once: true
+
+    - name: Assemble JSON array from accumulator
+      ansible.builtin.shell: |
+        if [ -f "{{ ebs_json_file }}.rows" ]; then
+          echo '[' > "{{ ebs_json_file }}"
+          paste -sd ',' "{{ ebs_json_file }}.rows" >> "{{ ebs_json_file }}"
+          echo ']' >> "{{ ebs_json_file }}"
+        else
+          echo '[]' > "{{ ebs_json_file }}"
+        fi
+      delegate_to: localhost
+      run_once: true
+      ignore_errors: true
+
+    - name: Set timestamp for S3 filenames
+      ansible.builtin.set_fact:
+        report_timestamp: "{{ now(utc=true, fmt='%Y-%m-%d_%H-%M') }}"
+      delegate_to: localhost
+      run_once: true
+
+    # ── Summary report ────────────────────────────────────────────────────────
+    # Column positions in 25-col CSV:
+    #  1=instance_id  2=server_name  3=private_ip  10=mount_point
+    #  13=current_size_gb  14=used_gb  16=used_pct  17=rec_gb
+    #  18=saving_gb  19=saving_pct  20=worth_reducing
+
+    - name: Generate plain-text summary report
+      ansible.builtin.shell: |
+        CSV="{{ ebs_success_csv }}"
+        OUT="{{ ebs_summary_txt }}"
+
+        echo "==================================================" >  "$OUT"
+        echo " EBS Storage Cost Savings — Fleet Summary Report"   >> "$OUT"
+        echo " Generated : {{ report_timestamp }} UTC"            >> "$OUT"
+        echo "==================================================" >> "$OUT"
+        echo ""                                                    >> "$OUT"
+
+        TOTAL_HOSTS=$(tail -n+2 "$CSV" | awk -F',' '{print $1}' | sort -u | wc -l | tr -d ' ')
+        REDUCIBLE=$(tail -n+2 "$CSV"   | awk -F',' '$20=="YES"{print $1}' | sort -u | wc -l | tr -d ' ')
+        TOTAL_SAVING=$(tail -n+2 "$CSV" | awk -F',' '$20=="YES"{sum+=$18} END{printf "%.0f", sum+0}')
+        HIGH_USE=$(tail -n+2 "$CSV"    | awk -F',' '{gsub(/%/,"",$16); if($16+0>=85) c++} END{print c+0}')
+
+        echo "Fleet overview"                                                >> "$OUT"
+        echo "  Hosts scanned            : $TOTAL_HOSTS"                    >> "$OUT"
+        echo "  Volumes worth reducing   : $REDUCIBLE"                      >> "$OUT"
+        echo "  Estimated total saving   : ${TOTAL_SAVING} GB"              >> "$OUT"
+        echo "  High-usage mounts (>=85%): $HIGH_USE"                       >> "$OUT"
+        echo ""                                                              >> "$OUT"
+
+        echo "Top 20 volumes by potential saving (GB)"                      >> "$OUT"
+        echo "--------------------------------------------------"            >> "$OUT"
+        printf "%-21s %-22s %-8s %8s %8s %8s %7s\n" \
+          "Instance ID" "Server Name" "Mount" "Size GB" "Rec GB" "Save GB" "Save %" >> "$OUT"
+        tail -n+2 "$CSV" \
+          | awk -F',' '$20=="YES"{printf "%-21s %-22s %-8s %8s %8s %8s %7s\n",$1,$2,$10,$13,$17,$18,$19}' \
+          | sort -k7 -rn \
+          | head -20 >> "$OUT"
+        echo "" >> "$OUT"
+
+        echo "High-usage mounts (>= 85% used)"                              >> "$OUT"
+        echo "--------------------------------------------------"            >> "$OUT"
+        tail -n+2 "$CSV" \
+          | awk -F',' '{gsub(/%/,"",$16); if($16+0>=85) printf "%-21s %-22s %-10s %6s%%\n",$1,$2,$10,$16}' \
+          >> "$OUT" || true
+        echo "" >> "$OUT"
+
+        echo "==================================================" >> "$OUT"
+        echo " S3 paths"                                          >> "$OUT"
+        echo "  CSV     : s3://{{ s3_bucket }}/{{ s3_prefix }}/linux_ebs_usage_report_{{ report_timestamp }}.csv"     >> "$OUT"
+        echo "  JSON    : s3://{{ s3_bucket }}/{{ s3_prefix }}/linux_ebs_usage_report_{{ report_timestamp }}.json"    >> "$OUT"
+        echo "  Summary : s3://{{ s3_bucket }}/{{ s3_prefix }}/linux_ebs_summary_report_{{ report_timestamp }}.txt"  >> "$OUT"
+        echo "==================================================" >> "$OUT"
+      delegate_to: localhost
+      run_once: true
+      ignore_errors: true
+
+    # ── S3 uploads ────────────────────────────────────────────────────────────
+
+    - name: Upload success CSV to S3
+      amazon.aws.s3_object:
+        bucket: "{{ s3_bucket }}"
+        object: "{{ s3_prefix }}/linux_ebs_usage_report_{{ report_timestamp }}.csv"
+        src: "{{ ebs_success_csv }}"
+        mode: put
+        region: "{{ aws_region }}"
+      delegate_to: localhost
+      run_once: true
+      register: s3_success_upload
+      ignore_errors: true
+
+    - name: Upload JSON report to S3
+      amazon.aws.s3_object:
+        bucket: "{{ s3_bucket }}"
+        object: "{{ s3_prefix }}/linux_ebs_usage_report_{{ report_timestamp }}.json"
+        src: "{{ ebs_json_file }}"
+        mode: put
+        region: "{{ aws_region }}"
+      delegate_to: localhost
+      run_once: true
+      register: s3_json_upload
+      ignore_errors: true
+
+    - name: Upload summary TXT to S3
+      amazon.aws.s3_object:
+        bucket: "{{ s3_bucket }}"
+        object: "{{ s3_prefix }}/linux_ebs_summary_report_{{ report_timestamp }}.txt"
+        src: "{{ ebs_summary_txt }}"
+        mode: put
+        region: "{{ aws_region }}"
+      delegate_to: localhost
+      run_once: true
+      register: s3_summary_upload
+      ignore_errors: true
+
+    - name: Upload failed hosts CSV to S3
+      amazon.aws.s3_object:
+        bucket: "{{ s3_bucket }}"
+        object: "{{ s3_prefix }}/linux_ebs_failed_hosts_{{ report_timestamp }}.csv"
+        src: "{{ ebs_failed_csv }}"
+        mode: put
+        region: "{{ aws_region }}"
+      delegate_to: localhost
+      run_once: true
+      register: s3_failed_upload
+      ignore_errors: true
+
+    # ── Final AWX console summary ─────────────────────────────────────────────
+
+    - name: Summary
+      ansible.builtin.debug:
+        msg:
+          - "=============================================="
+          - " EBS Analysis Complete"
+          - "=============================================="
+          - " Local files:"
+          - "   CSV     : {{ ebs_success_csv }}"
+          - "   JSON    : {{ ebs_json_file }}"
+          - "   Summary : {{ ebs_summary_txt }}"
+          - "   Failures: {{ ebs_failed_csv }}"
+          - " S3 uploads:"
+          - "   CSV     : {{ 'OK' if s3_success_upload is not failed else 'FAILED - check IAM permissions' }}"
+          - "   JSON    : {{ 'OK' if s3_json_upload     is not failed else 'FAILED - check IAM permissions' }}"
+          - "   Summary : {{ 'OK' if s3_summary_upload  is not failed else 'FAILED - check IAM permissions' }}"
+          - "   Failures: {{ 'OK' if s3_failed_upload   is not failed else 'FAILED - check IAM permissions' }}"
+          - " S3 path:"
+          - "   s3://{{ s3_bucket }}/{{ s3_prefix }}/linux_ebs_usage_report_{{ report_timestamp }}.csv"
+          - "=============================================="
+      delegate_to: localhost
+      run_once: true
+

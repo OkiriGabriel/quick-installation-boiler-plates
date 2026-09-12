@@ -1,0 +1,766 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Linux EC2 Discovery Lambda.
+  Scans all RUNNING Linux EC2 instances (Amazon Linux, Ubuntu, RHEL, CentOS).
+  Auto-attaches SSM policy to existing roles, or attaches baseline role to
+  instances with no role at all. Collects OS, services, mount points, disk
+  usage via SSM. Generates CSV + JSON + summary report and uploads to S3.
+  No VPC config needed — uses SSM which works over AWS endpoints.
+
+Parameters:
+  S3BucketName:
+    Type: String
+    Description: S3 bucket for discovery reports
+    Default: "your-ebs-reports-bucket"
+
+  S3KeyPrefix:
+    Type: String
+    Description: S3 key prefix for reports
+    Default: "linux-discovery/"
+
+  BufferPct:
+    Type: Number
+    Description: Buffer % to add on top of used space for recommended new size
+    Default: 30
+
+  MinVolumeSizeGb:
+    Type: Number
+    Description: Minimum recommended new volume size in GB
+    Default: 20
+
+Resources:
+
+  # ---------------------------------------------------------------------------
+  # BASELINE IAM ROLE & PROFILE
+  # Attached to instances that have NO role at all.
+  # Instances that already have a role get SSM policy added to their
+  # existing role instead (handled at runtime by the Lambda).
+  # ---------------------------------------------------------------------------
+  DiscoveryBaselinePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "LinuxDiscovery-BaselinePolicy-${AWS::Region}"
+      Description: Minimum SSM permissions for Linux instances to participate in discovery
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: SSMCore
+            Effect: Allow
+            Action:
+              - ssm:UpdateInstanceInformation
+              - ssmmessages:CreateControlChannel
+              - ssmmessages:CreateDataChannel
+              - ssmmessages:OpenControlChannel
+              - ssmmessages:OpenDataChannel
+              - ec2messages:AcknowledgeMessage
+              - ec2messages:DeleteMessage
+              - ec2messages:FailMessage
+              - ec2messages:GetEndpoint
+              - ec2messages:GetMessages
+              - ec2messages:SendReply
+            Resource: "*"
+
+  DiscoveryBaselineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "LinuxDiscovery-BaselineRole-${AWS::Region}"
+      Description: Attached to Linux instances that have no IAM role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - !Ref DiscoveryBaselinePolicy
+
+  DiscoveryBaselineInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub "LinuxDiscovery-BaselineProfile-${AWS::Region}"
+      Roles:
+        - !Ref DiscoveryBaselineRole
+
+  # ---------------------------------------------------------------------------
+  # LAMBDA IAM
+  # ---------------------------------------------------------------------------
+  DiscoveryLambdaPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "LinuxDiscovery-LambdaPolicy-${AWS::Region}"
+      Description: Allows Lambda to discover Linux EC2 instances and run SSM commands
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: EC2Describe
+            Effect: Allow
+            Action:
+              - ec2:DescribeInstances
+              - ec2:DescribeVolumes
+              - ec2:DescribeTags
+            Resource: "*"
+          - Sid: EC2AssociateProfile
+            Effect: Allow
+            Action:
+              - ec2:AssociateIamInstanceProfile
+            Resource: "*"
+          - Sid: IAMAttachPolicy
+            Effect: Allow
+            Action:
+              - iam:AttachRolePolicy
+              - iam:GetInstanceProfile
+              - iam:ListAttachedRolePolicies
+              - iam:PassRole
+            Resource: "*"
+          - Sid: SSMCommands
+            Effect: Allow
+            Action:
+              - ssm:SendCommand
+              - ssm:GetCommandInvocation
+              - ssm:ListCommandInvocations
+              - ssm:DescribeInstanceInformation
+            Resource: "*"
+          - Sid: S3Upload
+            Effect: Allow
+            Action:
+              - s3:PutObject
+              - s3:GetObject
+            Resource:
+              - !Sub "arn:aws:s3:::${S3BucketName}/${S3KeyPrefix}*"
+          - Sid: CloudWatchLogs
+            Effect: Allow
+            Action:
+              - logs:CreateLogGroup
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+            Resource: "*"
+
+  DiscoveryLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "LinuxDiscovery-LambdaRole-${AWS::Region}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - !Ref DiscoveryLambdaPolicy
+
+  # ---------------------------------------------------------------------------
+  # LAMBDA FUNCTION — no VpcConfig, SSM works without it
+  # ---------------------------------------------------------------------------
+  DiscoveryLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: LinuxEC2Discovery
+      Description: >
+        Scans all RUNNING Linux EC2 instances via SSM.
+        Auto-attaches SSM permissions where missing.
+        Generates CSV/JSON/summary reports in S3.
+        No VPC needed — SSM uses AWS managed endpoints.
+      Handler: index.lambda_handler
+      Runtime: python3.12
+      Role: !GetAtt DiscoveryLambdaRole.Arn
+      Timeout: 900
+      MemorySize: 512
+      Environment:
+        Variables:
+          S3_BUCKET: !Ref S3BucketName
+          S3_PREFIX: !Ref S3KeyPrefix
+          BUFFER_PCT: !Ref BufferPct
+          MIN_SIZE_GB: !Ref MinVolumeSizeGb
+          SSM_TIMEOUT_SECONDS: "90"
+          PARALLEL_BATCH_SIZE: "10"
+          BASELINE_PROFILE: !Sub "LinuxDiscovery-BaselineProfile-${AWS::Region}"
+          SSM_POLICY_ARN: "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+      Code:
+        ZipFile: |
+          import boto3
+          import csv
+          import io
+          import json
+          import logging
+          import math
+          import os
+          import re
+          import time
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+          from datetime import datetime, timezone
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          S3_BUCKET        = os.environ["S3_BUCKET"]
+          S3_PREFIX        = os.environ.get("S3_PREFIX", "linux-discovery/")
+          BUFFER_PCT       = float(os.environ.get("BUFFER_PCT", "30"))
+          MIN_SIZE_GB      = int(os.environ.get("MIN_SIZE_GB", "20"))
+          SSM_TIMEOUT      = int(os.environ.get("SSM_TIMEOUT_SECONDS", "90"))
+          PARALLEL_BATCH   = int(os.environ.get("PARALLEL_BATCH_SIZE", "10"))
+          BASELINE_PROFILE = os.environ.get("BASELINE_PROFILE", "LinuxDiscovery-BaselineProfile")
+          SSM_POLICY_ARN   = os.environ.get("SSM_POLICY_ARN", "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore")
+
+          DISCOVERY_SCRIPT = (
+              "echo '=== OS ===' && "
+              "cat /etc/os-release 2>/dev/null || cat /etc/redhat-release 2>/dev/null || echo Unknown && "
+              "echo '=== HOSTNAME ===' && hostname && "
+              "echo '=== DISK USAGE ===' && "
+              "df -h --output=source,fstype,size,used,avail,pcent,target 2>/dev/null "
+              "  | grep -Ev 'tmpfs|devtmpfs|udev|loop|squashfs' && "
+              "echo '=== BLOCK DEVICES ===' && "
+              "lsblk -o NAME,SIZE,TYPE,MOUNTPOINT,FSTYPE 2>/dev/null && "
+              "echo '=== RUNNING SERVICES ===' && "
+              "systemctl list-units --type=service --state=running --no-pager --no-legend 2>/dev/null "
+              "  | awk '{print $1}' | head -30 || echo 'systemctl not available' && "
+              "echo '=== TOP PROCESSES ===' && "
+              "ps aux --sort=-%cpu 2>/dev/null | head -8 || echo 'ps not available' && "
+              "echo '=== DOCKER ===' && "
+              "docker ps --format '{{.Names}} {{.Image}} {{.Status}}' 2>/dev/null "
+              "  || echo 'Docker not available' && "
+              "echo '=== OPEN PORTS ===' && "
+              "ss -tlnp 2>/dev/null | grep LISTEN | head -15 "
+              "  || netstat -tlnp 2>/dev/null | grep LISTEN | head -15 "
+              "  || echo 'Cannot determine ports' && "
+              "echo '=== END ==='"
+          )
+
+          def lambda_handler(event, context):
+              ec2 = boto3.client("ec2")
+              iam = boto3.client("iam")
+              ssm = boto3.client("ssm")
+              s3  = boto3.client("s3")
+
+              ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+              logger.info(f"Discovery started at {ts}")
+
+              instances = discover_linux_instances(ec2)
+              logger.info(f"Found {len(instances)} running Linux instances")
+
+              if not instances:
+                  return {"status": "complete", "message": "No running Linux instances found", "timestamp": ts, "total_instances": 0}
+
+              instances_needing_wait = ensure_ssm_access(instances, ec2, iam)
+
+              if instances_needing_wait:
+                  logger.info(f"Waiting 30s for {instances_needing_wait} profile attachment(s) to propagate...")
+                  time.sleep(30)
+
+              all_ids    = [i["instance_id"] for i in instances]
+              ssm_online = get_ssm_online_instances(ssm, all_ids)
+              logger.info(f"SSM online: {len(ssm_online)} of {len(instances)} instances")
+
+              results          = []
+              ssm_instances    = [i for i in instances if i["instance_id"] in ssm_online]
+              no_ssm_instances = [i for i in instances if i["instance_id"] not in ssm_online]
+
+              for inst in no_ssm_instances:
+                  results.append({
+                      **inst,
+                      "ssm_status":        "Offline",
+                      "error":             "SSM Agent not online — check agent is installed and running",
+                      "volumes":           [],
+                      "running_services":  [],
+                      "docker_running":    False,
+                      "docker_containers": [],
+                      "top_processes":     [],
+                      "open_ports":        [],
+                      "total_current_gb":  0,
+                      "total_new_gb":      0,
+                      "total_saving_gb":   0,
+                  })
+
+              with ThreadPoolExecutor(max_workers=PARALLEL_BATCH) as executor:
+                  futures = {executor.submit(discover_instance, inst, ssm, ec2): inst for inst in ssm_instances}
+                  for future in as_completed(futures):
+                      inst = futures[future]
+                      try:
+                          result = future.result()
+                          results.append(result)
+                          logger.info(f"Done: {inst['server_name']} saving={result.get('total_saving_gb', 0)}GB")
+                      except Exception as e:
+                          logger.error(f"Failed {inst['instance_id']}: {e}")
+                          results.append({**inst, "ssm_status": "Error", "error": str(e), "volumes": [], "total_saving_gb": 0})
+
+              results.sort(key=lambda x: x.get("server_name", ""))
+
+              csv_key     = f"{S3_PREFIX}{ts}/discovery-report.csv"
+              json_key    = f"{S3_PREFIX}{ts}/discovery-report.json"
+              summary_key = f"{S3_PREFIX}{ts}/summary.txt"
+
+              upload_to_s3(s3, generate_csv(results),         csv_key,     "text/csv")
+              upload_to_s3(s3, generate_json(results, ts),    json_key,    "application/json")
+              upload_to_s3(s3, generate_summary(results, ts), summary_key, "text/plain")
+
+              logger.info(f"Reports uploaded to s3://{S3_BUCKET}/{S3_PREFIX}{ts}/")
+
+              total_saving  = sum(r.get("total_saving_gb", 0)  for r in results)
+              total_current = sum(r.get("total_current_gb", 0) for r in results)
+              ssm_failed    = sum(1 for r in results if r.get("error"))
+
+              return {
+                  "status":           "complete",
+                  "timestamp":        ts,
+                  "total_instances":  len(instances),
+                  "ssm_online":       len(ssm_online),
+                  "ssm_failed":       ssm_failed,
+                  "total_current_tb": round(total_current / 1024, 2),
+                  "total_saving_tb":  round(total_saving  / 1024, 2),
+                  "total_saving_gb":  round(total_saving, 1),
+                  "s3_report":        f"s3://{S3_BUCKET}/{csv_key}",
+                  "s3_json":          f"s3://{S3_BUCKET}/{json_key}",
+                  "s3_summary":       f"s3://{S3_BUCKET}/{summary_key}",
+              }
+
+          def discover_linux_instances(ec2):
+              instances = []
+              paginator = ec2.get_paginator("describe_instances")
+              pages = paginator.paginate(Filters=[{"Name": "instance-state-name", "Values": ["running"]}])
+              for page in pages:
+                  for reservation in page["Reservations"]:
+                      for inst in reservation["Instances"]:
+                          if inst.get("Platform", "").lower() == "windows":
+                              continue
+                          instance_id = inst["InstanceId"]
+                          tags        = {t["Key"]: t["Value"] for t in inst.get("Tags", [])}
+                          server_name = tags.get("Name", instance_id)
+                          volumes     = [
+                              {"device": bdm["DeviceName"], "volume_id": bdm["Ebs"]["VolumeId"]}
+                              for bdm in inst.get("BlockDeviceMappings", [])
+                              if "Ebs" in bdm
+                          ]
+                          instances.append({
+                              "instance_id":       instance_id,
+                              "server_name":       server_name,
+                              "instance_type":     inst.get("InstanceType", "unknown"),
+                              "private_ip":        inst.get("PrivateIpAddress", ""),
+                              "availability_zone": inst["Placement"]["AvailabilityZone"],
+                              "iam_profile":       inst.get("IamInstanceProfile", {}).get("Arn", ""),
+                              "tags":              tags,
+                              "attached_volumes":  volumes,
+                          })
+              return instances
+
+          def ensure_ssm_access(instances, ec2, iam):
+              newly_attached = 0
+              for inst in instances:
+                  iid         = inst["instance_id"]
+                  profile_arn = inst.get("iam_profile", "")
+                  if not profile_arn:
+                      try:
+                          ec2.associate_iam_instance_profile(
+                              IamInstanceProfile={"Name": BASELINE_PROFILE},
+                              InstanceId=iid,
+                          )
+                          logger.info(f"{iid}: attached baseline profile (had no role)")
+                          newly_attached += 1
+                      except Exception as e:
+                          logger.error(f"{iid}: could not attach baseline profile: {e}")
+                  else:
+                      prof_name = profile_arn.split("/")[-1]
+                      try:
+                          prof_data = iam.get_instance_profile(InstanceProfileName=prof_name)
+                          for role in prof_data["InstanceProfile"]["Roles"]:
+                              role_name = role["RoleName"]
+                              attached  = iam.list_attached_role_policies(RoleName=role_name)
+                              policy_arns = [p["PolicyArn"] for p in attached["AttachedPolicies"]]
+                              if SSM_POLICY_ARN not in policy_arns:
+                                  iam.attach_role_policy(RoleName=role_name, PolicyArn=SSM_POLICY_ARN)
+                                  logger.info(f"{iid}: attached SSM policy to existing role {role_name}")
+                              else:
+                                  logger.info(f"{iid}: SSM policy already present on {role_name}")
+                      except Exception as e:
+                          logger.error(f"{iid}: could not update existing role: {e}")
+              return newly_attached
+
+          def get_ssm_online_instances(ssm, instance_ids):
+              online = set()
+              for i in range(0, len(instance_ids), 50):
+                  batch = instance_ids[i:i+50]
+                  try:
+                      resp = ssm.describe_instance_information(Filters=[{"Key": "InstanceIds", "Values": batch}])
+                      for info in resp.get("InstanceInformationList", []):
+                          if info.get("PingStatus") == "Online":
+                              online.add(info["InstanceId"])
+                  except Exception as e:
+                      logger.warning(f"SSM describe error: {e}")
+              return online
+
+          def discover_instance(inst, ssm, ec2):
+              instance_id = inst["instance_id"]
+              server_name = inst["server_name"]
+              logger.info(f"Discovering: {server_name} ({instance_id})")
+              resp = ssm.send_command(
+                  InstanceIds=[instance_id],
+                  DocumentName="AWS-RunShellScript",
+                  Parameters={"commands": [DISCOVERY_SCRIPT]},
+                  TimeoutSeconds=SSM_TIMEOUT,
+                  Comment="LinuxDiscovery",
+              )
+              cmd_id       = resp["Command"]["CommandId"]
+              raw_output   = wait_for_ssm(ssm, cmd_id, instance_id)
+              volume_sizes = get_volume_sizes(ec2, inst["attached_volumes"])
+              parsed       = parse_discovery_output(raw_output, volume_sizes)
+              return {**inst, "ssm_status": "Online", "error": "", **parsed}
+
+          def wait_for_ssm(ssm, cmd_id, instance_id):
+              deadline = time.time() + SSM_TIMEOUT
+              while time.time() < deadline:
+                  time.sleep(5)
+                  try:
+                      result = ssm.get_command_invocation(CommandId=cmd_id, InstanceId=instance_id)
+                      status = result["Status"]
+                      if status == "Success":
+                          return result.get("StandardOutputContent", "")
+                      elif status in ("Failed", "Cancelled", "TimedOut"):
+                          logger.warning(f"SSM command {status} for {instance_id}")
+                          return result.get("StandardOutputContent", "") or f"ERROR: {status}"
+                  except ssm.exceptions.InvocationDoesNotExist:
+                      time.sleep(3)
+                  except Exception as e:
+                      logger.warning(f"SSM wait error: {e}")
+              return "ERROR: Timed out"
+
+          def get_volume_sizes(ec2, attached_volumes):
+              sizes = {}
+              for vol in attached_volumes:
+                  try:
+                      resp = ec2.describe_volumes(VolumeIds=[vol["volume_id"]])
+                      v    = resp["Volumes"][0]
+                      sizes[vol["device"]] = {
+                          "volume_id":   vol["volume_id"],
+                          "size_gb":     v["Size"],
+                          "volume_type": v.get("VolumeType", "gp2"),
+                          "iops":        v.get("Iops", 0),
+                          "throughput":  v.get("Throughput", 0),
+                      }
+                  except Exception as e:
+                      logger.warning(f"Could not get volume {vol['volume_id']}: {e}")
+              return sizes
+
+          def normalise_device(dev):
+              d = dev.replace("/dev/", "")
+              m = re.match(r'nvme(\d+)n\d+(?:p\d+)?$', d)
+              if m:
+                  idx = int(m.group(1))
+                  d   = "xvd" + chr(ord("a") + idx)
+              else:
+                  d = re.sub(r'^([a-z]+)\d+$', r'\1', d)
+              d = d.replace("xvd", "sd")
+              return d
+
+          def parse_discovery_output(raw_output, volume_sizes):
+              def get_section(name, next_name):
+                  start = raw_output.find(f"=== {name} ===")
+                  end   = raw_output.find(f"=== {next_name} ===")
+                  if start == -1:
+                      return ""
+                  return raw_output[start + len(f"=== {name} ==="):end if end != -1 else len(raw_output)].strip()
+
+              os_section = get_section("OS", "HOSTNAME")
+              os_version = "Unknown"
+              for line in os_section.split("\n"):
+                  if line.startswith("PRETTY_NAME="):
+                      os_version = line.split("=", 1)[1].strip().strip('"')
+                      break
+                  elif line.startswith("NAME=") and os_version == "Unknown":
+                      os_version = line.split("=", 1)[1].strip().strip('"')
+              if os_version == "Unknown" and os_section:
+                  os_version = os_section.split("\n")[0].strip()
+
+              hostname     = get_section("HOSTNAME", "DISK USAGE").strip().split("\n")[0]
+              disk_section = get_section("DISK USAGE", "BLOCK DEVICES")
+              volumes      = []
+
+              def to_gb(s):
+                  s = str(s).upper().strip()
+                  try:
+                      if s.endswith("T"):   return float(s[:-1]) * 1024
+                      elif s.endswith("G"): return float(s[:-1])
+                      elif s.endswith("M"): return float(s[:-1]) / 1024
+                      elif s.endswith("K"): return float(s[:-1]) / 1024 / 1024
+                      else:                 return float(s)
+                  except: return 0
+
+              for line in disk_section.split("\n"):
+                  parts = line.split()
+                  if len(parts) < 7 or parts[0] in ("Filesystem", "Source"):
+                      continue
+                  source, fstype, size_s, used_s, avail_s, pct_s, mount = (
+                      parts[0], parts[1], parts[2], parts[3], parts[4], parts[5].replace("%", ""), parts[6]
+                  )
+                  skip_mounts = ["/boot/efi", "/boot", "/run", "/sys", "/proc", "/dev"]
+                  if any(mount.startswith(m) for m in skip_mounts):
+                      continue
+                  if source.startswith(("tmpfs", "devtmpfs")) or "loop" in source:
+                      continue
+
+                  size_gb  = round(to_gb(size_s), 1)
+                  used_gb  = round(to_gb(used_s), 1)
+                  avail_gb = round(to_gb(avail_s), 1)
+                  pct_used = int(pct_s) if pct_s.isdigit() else 0
+
+                  new_size_gb = max(math.ceil(used_gb * (1 + BUFFER_PCT / 100)), MIN_SIZE_GB)
+                  saving_gb   = round(size_gb - new_size_gb, 1)
+                  saving_pct  = round((saving_gb / size_gb * 100), 1) if size_gb > 0 else 0
+
+                  aws_vol  = {}
+                  norm_src = normalise_device(source)
+                  for dev, details in volume_sizes.items():
+                      if normalise_device(dev) == norm_src:
+                          aws_vol = details
+                          break
+
+                  volume_role = "Root" if mount == "/" else "Data"
+
+                  if volume_role == "Root":
+                      recommendation = "Leave — root volume, do not resize"
+                  elif pct_used >= 85:
+                      recommendation = f"Expand — {pct_used}% used, critically full"
+                  elif pct_used >= 70:
+                      recommendation = f"Leave — {pct_used}% used, not safe to reduce"
+                  elif saving_gb <= 0:
+                      recommendation = f"Leave — {pct_used}% used, no saving available"
+                  elif saving_gb < 50:
+                      recommendation = f"Leave — saving only {saving_gb}GB, not worth reducing"
+                  else:
+                      recommendation = f"Reduce — {pct_used}% used, save {saving_gb}GB ({saving_pct}%)"
+
+                  volumes.append({
+                      "mount_point":             mount,
+                      "device":                  source,
+                      "fstype":                  fstype,
+                      "volume_id":               aws_vol.get("volume_id", ""),
+                      "volume_type":             aws_vol.get("volume_type", ""),
+                      "volume_role":             volume_role,
+                      "current_size_gb":         size_gb,
+                      "used_gb":                 used_gb,
+                      "avail_gb":                avail_gb,
+                      "pct_used":                pct_used,
+                      "recommended_new_size_gb": new_size_gb,
+                      "saving_gb":               saving_gb,
+                      "saving_pct":              saving_pct,
+                      "worth_reducing":          saving_gb > 50,
+                      "recommendation":          recommendation,
+                  })
+
+              svc_section = get_section("RUNNING SERVICES", "TOP PROCESSES")
+              services    = []
+              for line in svc_section.split("\n"):
+                  svc = line.strip()
+                  if svc and not svc.startswith(("Cannot", "systemctl")):
+                      if svc.endswith(".service"):
+                          services.append(svc.replace(".service", ""))
+                      elif len(svc) > 2 and "." not in svc:
+                          services.append(svc)
+
+              docker_section    = get_section("DOCKER", "OPEN PORTS")
+              docker_running    = "Docker not available" not in docker_section and bool(docker_section.strip())
+              docker_containers = [l.strip() for l in docker_section.split("\n") if l.strip() and "Docker not" not in l]
+
+              port_section = get_section("OPEN PORTS", "END")
+              open_ports   = []
+              for line in port_section.split("\n"):
+                  if "LISTEN" in line or ":" in line:
+                      for p in line.split():
+                          if ":" in p:
+                              port = p.split(":")[-1]
+                              if port.isdigit() and port not in open_ports:
+                                  open_ports.append(port)
+
+              top_section   = get_section("TOP PROCESSES", "DOCKER")
+              top_processes = []
+              for line in top_section.split("\n")[1:6]:
+                  parts = line.split()
+                  if len(parts) >= 11:
+                      top_processes.append({"user": parts[0], "cpu": parts[2], "mem": parts[3], "command": " ".join(parts[10:])[:60]})
+
+              total_current_gb = round(sum(v["current_size_gb"]        for v in volumes), 1)
+              total_new_gb     = round(sum(v["recommended_new_size_gb"] for v in volumes), 1)
+              total_saving_gb  = round(sum(v["saving_gb"] for v in volumes if v["saving_gb"] > 0), 1)
+
+              return {
+                  "os_version":             os_version,
+                  "hostname":               hostname,
+                  "volumes":                volumes,
+                  "running_services":       services[:20],
+                  "docker_running":         docker_running,
+                  "docker_containers":      docker_containers,
+                  "open_ports":             open_ports[:10],
+                  "top_processes":          top_processes,
+                  "total_current_gb":       total_current_gb,
+                  "total_new_gb":           total_new_gb,
+                  "total_saving_gb":        total_saving_gb,
+                  "volumes_worth_reducing": sum(1 for v in volumes if v["worth_reducing"]),
+              }
+
+          def generate_csv(results):
+              output = io.StringIO()
+              writer = csv.writer(output)
+              writer.writerow([
+                  "Instance ID", "Server Name", "Hostname", "Private IP",
+                  "Instance Type", "Availability Zone", "OS Version", "SSM Status",
+                  "Volume ID", "Volume Type", "Volume Role", "Mount Point", "Device",
+                  "Filesystem", "Current Size (GB)", "Used (GB)", "Available (GB)",
+                  "Used %", "Recommended New Size (GB)", "Saving (GB)", "Saving %",
+                  "Worth Reducing", "Recommendation", "Running Services",
+                  "Docker Running", "Docker Containers", "Open Ports", "Error",
+              ])
+              for r in results:
+                  base = [
+                      r.get("instance_id", ""),   r.get("server_name", ""),
+                      r.get("hostname", ""),       r.get("private_ip", ""),
+                      r.get("instance_type", ""), r.get("availability_zone", ""),
+                      r.get("os_version", ""),     r.get("ssm_status", ""),
+                  ]
+                  services   = " | ".join(r.get("running_services", [])[:8])
+                  docker     = "Yes" if r.get("docker_running") else "No"
+                  containers = " | ".join(r.get("docker_containers", [])[:3])
+                  ports      = " | ".join(r.get("open_ports", [])[:8])
+                  error      = r.get("error", "")
+                  if not r.get("volumes"):
+                      writer.writerow(base + ["", "", "No data volumes" if not error else "", "", "", "", "", "", "", "", "", "", services, docker, containers, ports, error])
+                  else:
+                      for v in r["volumes"]:
+                          writer.writerow(base + [
+                              v.get("volume_id", ""),   v.get("volume_type", ""),
+                              v.get("volume_role", ""), v.get("mount_point", ""),
+                              v.get("device", ""),      v.get("fstype", ""),
+                              v.get("current_size_gb", ""), v.get("used_gb", ""),
+                              v.get("avail_gb", ""),    str(v.get("pct_used", "")) + "%",
+                              v.get("recommended_new_size_gb", ""),
+                              v.get("saving_gb", ""),   str(v.get("saving_pct", "")) + "%",
+                              "Yes" if v.get("worth_reducing") else "No",
+                              v.get("recommendation", ""),
+                              services, docker, containers, ports, "",
+                          ])
+              return output.getvalue()
+
+          def generate_json(results, ts):
+              total_saving  = sum(r.get("total_saving_gb", 0)  for r in results)
+              total_current = sum(r.get("total_current_gb", 0) for r in results)
+              return json.dumps({
+                  "timestamp":        ts,
+                  "total_instances":  len(results),
+                  "ssm_online":       sum(1 for r in results if r.get("ssm_status") == "Online"),
+                  "ssm_failed":       sum(1 for r in results if r.get("error")),
+                  "total_current_gb": round(total_current, 1),
+                  "total_current_tb": round(total_current / 1024, 2),
+                  "total_saving_gb":  round(total_saving, 1),
+                  "total_saving_tb":  round(total_saving / 1024, 2),
+                  "buffer_pct":       BUFFER_PCT,
+                  "min_size_gb":      MIN_SIZE_GB,
+                  "servers":          results,
+              }, indent=2, default=str)
+
+          def generate_summary(results, ts):
+              lines = ["=" * 60, "LINUX EC2 DISCOVERY SUMMARY", "=" * 60]
+              lines.append(f"Timestamp:              {ts}")
+              lines.append(f"Total instances:        {len(results)}")
+              lines.append(f"SSM online:             {sum(1 for r in results if r.get('ssm_status') == 'Online')}")
+              lines.append(f"SSM failed:             {sum(1 for r in results if r.get('error'))}")
+              lines.append("")
+              total_current = sum(r.get("total_current_gb", 0) for r in results)
+              total_new     = sum(r.get("total_new_gb", 0)     for r in results)
+              total_saving  = sum(r.get("total_saving_gb", 0)  for r in results)
+              lines.append(f"Total current storage:  {total_current:.1f} GB  ({total_current/1024:.2f} TB)")
+              lines.append(f"Total after reduction:  {total_new:.1f} GB  ({total_new/1024:.2f} TB)")
+              lines.append(f"Total savings:          {total_saving:.1f} GB  ({total_saving/1024:.2f} TB)")
+              lines.append(f"Buffer added:           {BUFFER_PCT}%")
+              lines.append("")
+              os_counts = {}
+              for r in results:
+                  os = r.get("os_version", "Unknown")
+                  if   "Ubuntu"   in os: os = "Ubuntu"
+                  elif "Red Hat"  in os or "RHEL" in os: os = "RHEL"
+                  elif "CentOS"   in os: os = "CentOS"
+                  elif "Amazon Linux 2" in os: os = "Amazon Linux 2"
+                  elif "Amazon Linux"   in os: os = "Amazon Linux"
+                  else: os = os[:30]
+                  os_counts[os] = os_counts.get(os, 0) + 1
+              lines.append("OS Distribution:")
+              for os, count in sorted(os_counts.items(), key=lambda x: -x[1]):
+                  lines.append(f"  {count:3d}x  {os}")
+              lines.append("")
+              svc_counts = {}
+              for r in results:
+                  for svc in r.get("running_services", []):
+                      svc_counts[svc] = svc_counts.get(svc, 0) + 1
+              lines.append("Top Running Services:")
+              for svc, count in sorted(svc_counts.items(), key=lambda x: -x[1])[:15]:
+                  lines.append(f"  {count:3d}x  {svc}")
+              lines.append("")
+              docker_count = sum(1 for r in results if r.get("docker_running"))
+              lines.append(f"Running Docker:         {docker_count} servers")
+              lines.append("")
+              lines.append("Top 10 Servers by Potential Saving:")
+              for r in sorted(results, key=lambda x: x.get("total_saving_gb", 0), reverse=True)[:10]:
+                  lines.append(f"  {r.get('server_name',''):<35} {r.get('total_saving_gb', 0):6.1f} GB")
+              lines.append("")
+              errors = [r for r in results if r.get("error")]
+              if errors:
+                  lines.append(f"Errors ({len(errors)} servers):")
+                  for r in errors:
+                      lines.append(f"  {r.get('instance_id','')}  {r.get('server_name','')}: {r.get('error','')}")
+                  lines.append("")
+              lines.append("=" * 60)
+              lines.append(f"Report: s3://{S3_BUCKET}/{S3_PREFIX}{ts}/")
+              lines.append("=" * 60)
+              return "\n".join(lines)
+
+          def upload_to_s3(s3, content, key, content_type):
+              s3.put_object(
+                  Bucket=S3_BUCKET,
+                  Key=key,
+                  Body=content.encode("utf-8") if isinstance(content, str) else content,
+                  ContentType=content_type,
+              )
+              logger.info(f"Uploaded: s3://{S3_BUCKET}/{key}")
+
+# ---------------------------------------------------------------------------
+# OUTPUTS
+# ---------------------------------------------------------------------------
+
+Outputs:
+  LambdaFunctionName:
+    Description: Lambda function name
+    Value: !Ref DiscoveryLambda
+
+  LambdaFunctionArn:
+    Description: Lambda function ARN
+    Value: !GetAtt DiscoveryLambda.Arn
+
+  BaselineRoleName:
+    Description: IAM role attached to instances that had no role at all
+    Value: !Ref DiscoveryBaselineRole
+
+  BaselineProfileName:
+    Description: Instance profile attached to instances with no role
+    Value: !Ref DiscoveryBaselineInstanceProfile
+
+  InvokeCommand:
+    Description: Run this to trigger the discovery
+    Value: !Sub >-
+      aws lambda invoke
+      --function-name ${DiscoveryLambda}
+      --region ${AWS::Region}
+      --payload '{}'
+      /tmp/discovery-result.json
+      && cat /tmp/discovery-result.json
+
+  S3ReportsLocation:
+    Description: Where reports are uploaded
+    Value: !Sub "s3://${S3BucketName}/${S3KeyPrefix}"
+
+  DownloadReports:
+    Description: Download all reports from latest run
+    Value: !Sub >-
+      aws s3 cp
+      s3://${S3BucketName}/${S3KeyPrefix}
+      ./discovery-reports/
+      --recursive
+      --region ${AWS::Region}

@@ -1,0 +1,857 @@
+---
+- name: Reduce EBS Volumes (Linux — SSH, no SSM)
+  hosts: "{{ ebs_host_limit | default(target_host | default('all', true), true) }}"
+  gather_facts: false
+  become: false
+  ignore_unreachable: true
+  vars:
+    ansible_python_interpreter: auto_silent
+    ansible_ssh_extra_args: "-o StrictHostKeyChecking=no"
+
+    # ── AWS / S3 ──────────────────────────────────────────────────────────────
+    aws_region:  "eu-west-1"
+    s3_bucket:   "ebs-reports-xxxxxxxxxxxx-eu-west-1"
+    s3_prefix:   "linux-reduction-logs"
+
+    # ── Safety ────────────────────────────────────────────────────────────────
+    dry_run: false          # set to true to skip all destructive steps
+    rsync_timeout_s: 28800  # 8 hours max for bulk rsync
+    delta_timeout_s: 1800   # 30 mins max for delta rsync
+
+    # ── Volume definitions ────────────────────────────────────────────────────
+    # Only the commented-out servers from the bash script are included here.
+    # Servers already processed by bash are NOT listed.
+    # Format per entry:
+    #   instance_id  : EC2 instance ID
+    #   old_vol_id   : existing EBS volume ID
+    #   mount_point  : current mount point on the instance
+    #   device       : current device path (as seen by AWS API)
+    #   new_size_gb  : target size for the new volume
+    #   service      : systemd service to stop/start for delta sync
+    #   az           : availability zone of the instance
+    #   lvm          : true = LVM volume, will be skipped with instructions
+    ebs_volume_map:
+      # ── Wave 1 — Pilot ────────────────────────────────────────────────────
+      "i-0xxxxxxxxxxxxxxx1":       # [Integration] xxxxxx-docker
+        - { old_vol_id: "vol-0xxxxxxxxxxxxxxx1", mount_point: "/opt",           device: "/dev/nvme1n1p1", new_size_gb: 10,  service: "docker", az: "eu-west-1a", lvm: false }
+
+      "i-0xxxxxxxxxxxxxxx2":       # [QA] xxxxxx-be01  (multiple volumes)
+        - { old_vol_id: "vol-0xxxxxxxxxxxxxxx2", mount_point: "/opt/cosmos",     device: "/dev/nvme1n1",   new_size_gb: 10,  service: "docker", az: "eu-west-1a", lvm: false }
+        - { old_vol_id: "vol-0xxxxxxxxxxxxxxx3", mount_point: "/opt/cosmos_var", device: "/dev/nvme2n1",   new_size_gb: 10,  service: "docker", az: "eu-west-1a", lvm: false }
+        - { old_vol_id: "vol-0xxxxxxxxxxxxxxx4", mount_point: "/opt/cosmos_log", device: "/dev/nvme3n1",   new_size_gb: 88,  service: "docker", az: "eu-west-1a", lvm: false }
+
+      # ── Wave 4 ────────────────────────────────────────────────────────────
+      "i-0xxxxxxxxxxxxxxx3":       # [QA] xxxxxx-mongo01
+        - { old_vol_id: "vol-0xxxxxxxxxxxxxxx5", mount_point: "/opt/cosmos_var", device: "/dev/nvme1n1",   new_size_gb: 38,  service: "docker", az: "eu-west-1a", lvm: false }
+
+      "i-0xxxxxxxxxxxxxxx4":       # [QA] xxxxxx-be02  (multiple volumes including LVM)
+        - { old_vol_id: "vol-12345678",           mount_point: "/opt/cosmos_log", device: "/dev/mapper/vg_log-lv_log", new_size_gb: 85,  service: "docker", az: "eu-west-1a", lvm: true  }
+        - { old_vol_id: "vol-abcdef12",           mount_point: "/opt/cosmos",     device: "/dev/mapper/vg_app-lv_app", new_size_gb: 14,  service: "docker", az: "eu-west-1a", lvm: true  }
+        - { old_vol_id: "vol-0xxxxxxxxxxxxxxx6",  mount_point: "/var/lib/docker", device: "/dev/nvme3n1",   new_size_gb: 33,  service: "docker", az: "eu-west-1a", lvm: false }
+
+      # ── Wave 5 ────────────────────────────────────────────────────────────
+      "i-0xxxxxxxxxxxxxxx5":       # [QA] xxxxxx-services
+        - { old_vol_id: "vol-0xxxxxxxxxxxxxxx7", mount_point: "/opt",            device: "/dev/nvme1n1p1", new_size_gb: 268, service: "docker", az: "eu-west-1a", lvm: false }
+
+      "i-abcdef12":                # [QA] xxxxxx-db01
+        - { old_vol_id: "vol-0xxxxxxxxxxxxxxx8", mount_point: "/dbxxxxxx",       device: "/dev/nvme2n1p1", new_size_gb: 392, service: "slapd",  az: "eu-west-1a", lvm: false }
+
+      # ── Wave 6 ────────────────────────────────────────────────────────────
+      "i-0xxxxxxxxxxxxxxx6":       # [QA] xxxxxx-server01
+        - { old_vol_id: "vol-0xxxxxxxxxxxxxxx9", mount_point: "/opt",            device: "/dev/nvme1n1p1", new_size_gb: 116, service: "docker", az: "eu-west-1a", lvm: false }
+
+  tasks:
+
+    # =========================================================================
+    # CONTROLLER SETUP — runs once
+    # =========================================================================
+
+    - name: Set job-scoped file paths
+      ansible.builtin.set_fact:
+        ebs_reduce_log:    "/tmp/ebs_reduce_{{ tower_job_id | default('local') }}.log"
+        ebs_reduce_csv:    "/tmp/ebs_reduce_{{ tower_job_id | default('local') }}_results.csv"
+        ebs_reduce_failed: "/tmp/ebs_reduce_{{ tower_job_id | default('local') }}_failed.csv"
+
+    - name: Clear old output files
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ ebs_reduce_log }}"
+        - "{{ ebs_reduce_csv }}"
+        - "{{ ebs_reduce_failed }}"
+      delegate_to: localhost
+      run_once: true
+      ignore_errors: true
+
+    - name: Write CSV header
+      ansible.builtin.lineinfile:
+        path: "{{ ebs_reduce_csv }}"
+        line: "instance_id,server_name,mount_point,old_vol_id,new_vol_id,old_size_gb,new_size_gb,saving_gb,status,snapshot_id,error"
+        create: true
+      delegate_to: localhost
+      run_once: true
+
+    # =========================================================================
+    # INSTANCE IDENTITY — AWS API
+    # =========================================================================
+
+    - name: Check EC2 instance info via AWS API
+      amazon.aws.ec2_instance_info:
+        filters:
+          "private-ip-address": "{{ ansible_host | default(inventory_hostname) }}"
+        region: "{{ aws_region }}"
+      register: ec2_info
+      delegate_to: localhost
+      ignore_errors: true
+
+    - name: Set instance identity facts
+      ansible.builtin.set_fact:
+        instance_id:    "{{ ec2_info.instances[0].instance_id                 | default('') }}"
+        instance_type:  "{{ ec2_info.instances[0].instance_type               | default('unknown') }}"
+        instance_az:    "{{ ec2_info.instances[0].placement.availability_zone | default('unknown') }}"
+        instance_state: "{{ ec2_info.instances[0].state.name                  | default('unknown') }}"
+        server_name:    "{{ ec2_tags.Name | default(inventory_hostname) }}"
+        ec2_tags:       "{{ ec2_info.instances[0].tags | default({}) }}"
+
+    - name: Debug instance identity
+      ansible.builtin.debug:
+        msg:
+          - "instance_id    : {{ instance_id }}"
+          - "instance_state : {{ instance_state }}"
+          - "server_name    : {{ server_name }}"
+          - "instance_az    : {{ instance_az }}"
+
+    - name: Skip host if not in volume map
+      ansible.builtin.meta: end_host
+      when: instance_id not in ebs_volume_map
+
+    - name: Set volumes to process for this host
+      ansible.builtin.set_fact:
+        host_volumes: "{{ ebs_volume_map[instance_id] }}"
+
+    - name: Skip host if instance is not running
+      ansible.builtin.meta: end_host
+      when: instance_state != 'running'
+
+    # =========================================================================
+    # PHASE 1 — SNAPSHOTS (no instance stop, no service stop)
+    # =========================================================================
+
+    - name: "PHASE 1 | Check for existing snapshots (reuse if already done)"
+      ansible.builtin.shell: |
+        aws ec2 describe-snapshots \
+          --region "{{ aws_region }}" \
+          --filters "Name=volume-id,Values={{ item.old_vol_id }}" \
+                    "Name=tag:CreatedBy,Values=AnsibleEBSReducer" \
+                    "Name=status,Values=completed" \
+          --query "sort_by(Snapshots, &StartTime)[-1].SnapshotId" \
+          --output text 2>/dev/null || echo "None"
+      loop: "{{ host_volumes }}"
+      loop_control:
+        label: "{{ item.old_vol_id }}"
+      when: not item.lvm
+      register: existing_snap_check
+      delegate_to: localhost
+      ignore_errors: true
+
+    - name: "PHASE 1 | Create snapshots of existing volumes (skip if already exists)"
+      amazon.aws.ec2_snapshot:
+        volume_id:   "{{ item.item.old_vol_id }}"
+        description: "ebs-reduce-{{ server_name }}-{{ item.item.mount_point | replace('/', '_') }}-{{ now(utc=true, fmt='%Y-%m-%d') }}"
+        region:      "{{ aws_region }}"
+        wait:        true
+        wait_timeout: 7200
+        snapshot_tags:
+          Name:        "ebs-reduce-{{ server_name }}-{{ item.item.mount_point | replace('/', '_') }}"
+          CreatedBy:   "AnsibleEBSReducer"
+          SourceVolume: "{{ item.item.old_vol_id }}"
+          Server:      "{{ server_name }}"
+      loop: "{{ existing_snap_check.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.old_vol_id }} → {{ item.item.mount_point }}"
+      when:
+        - not item.item.lvm
+        - (item.stdout | default('None') | trim) in ['None', '']
+      register: snapshot_results
+      delegate_to: localhost
+      ignore_errors: true
+
+    - name: Log snapshot failures
+      ansible.builtin.lineinfile:
+        path: "{{ ebs_reduce_failed }}"
+        line: "{{ instance_id }},{{ server_name }},{{ item.item.item.mount_point | default('unknown') }},SNAPSHOT_FAILED,{{ item.msg | default('unknown error') | regex_replace(',', ';') }}"
+        create: true
+      delegate_to: localhost
+      loop: "{{ snapshot_results.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.item.mount_point | default('unknown') }}"
+      when:
+        - snapshot_results is defined
+        - item.failed | default(false)
+      ignore_errors: true
+
+    - name: Build snapshot ID map (existing reused + newly created)
+      ansible.builtin.set_fact:
+        snap_id_map: >-
+          {%- set m = {} -%}
+          {%- for r in (existing_snap_check.results | default([])) -%}
+            {%- set sid = r.stdout | default('') | trim -%}
+            {%- if sid and sid not in ['None', ''] -%}
+              {%- set _ = m.update({r.item.old_vol_id: sid}) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- for r in (snapshot_results.results | default([])) -%}
+            {%- if not (r.failed | default(false)) -%}
+              {%- set _ = m.update({r.item.item.old_vol_id: r.snapshot_id | default(r.snapshot.snapshot_id | default('unknown'))}) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ m }}
+
+    - name: Debug snapshots taken
+      ansible.builtin.debug:
+        msg: "Snapshots: {{ snap_id_map | default({}) }}"
+
+    # =========================================================================
+    # PHASE 2 — CREATE NEW SMALLER VOLUMES
+    # =========================================================================
+
+    - name: "PHASE 2 | Check for existing replacement volumes (reuse if already created)"
+      ansible.builtin.shell: |
+        aws ec2 describe-volumes \
+          --region "{{ aws_region }}" \
+          --filters "Name=tag:CreatedBy,Values=AnsibleEBSReducer" \
+                    "Name=tag:ReplacementFor,Values={{ item.old_vol_id }}" \
+          --query "sort_by(Volumes, &CreateTime)[-1].VolumeId" \
+          --output text 2>/dev/null || echo "None"
+      loop: "{{ host_volumes }}"
+      loop_control:
+        label: "{{ item.old_vol_id }}"
+      when: not item.lvm
+      register: existing_vol_check
+      delegate_to: localhost
+      ignore_errors: true
+
+    - name: "PHASE 2 | Create new smaller EBS volumes (skip if already exists)"
+      amazon.aws.ec2_vol:
+        state:             present
+        availability_zone: "{{ item.item.az }}"
+        volume_size:       "{{ item.item.new_size_gb }}"
+        volume_type:       gp3
+        region:            "{{ aws_region }}"
+        tags:
+          Name:          "reduced-{{ server_name }}-{{ item.item.mount_point | replace('/', '_') }}"
+          CreatedBy:     "AnsibleEBSReducer"
+          ReplacementFor: "{{ item.item.old_vol_id }}"
+          Server:        "{{ server_name }}"
+          MountPoint:    "{{ item.item.mount_point }}"
+      loop: "{{ existing_vol_check.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.old_vol_id }} → {{ item.item.new_size_gb }}GB"
+      when:
+        - not item.item.lvm
+        - (item.stdout | default('None') | trim) in ['None', '']
+      register: new_vol_results
+      delegate_to: localhost
+      ignore_errors: true
+
+    - name: Build new volume ID map (existing reused + newly created)
+      ansible.builtin.set_fact:
+        new_vol_map: >-
+          {%- set m = {} -%}
+          {%- for r in (existing_vol_check.results | default([])) -%}
+            {%- set vid = r.stdout | default('') | trim -%}
+            {%- if vid and vid not in ['None', ''] -%}
+              {%- set _ = m.update({r.item.old_vol_id: {'vol_id': vid, 'mount': r.item.mount_point, 'device': r.item.device, 'new_size': r.item.new_size_gb, 'service': r.item.service}}) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {%- for r in (new_vol_results.results | default([])) -%}
+            {%- if not (r.failed | default(false)) and not (r.skipped | default(false)) -%}
+              {%- set vid = r.volume_id | default(r.volume.id | default('')) -%}
+              {%- if vid and vid != 'unknown' -%}
+                {%- set _ = m.update({r.item.item.old_vol_id: {'vol_id': vid, 'mount': r.item.item.mount_point, 'device': r.item.item.device, 'new_size': r.item.item.new_size_gb, 'service': r.item.item.service}}) -%}
+              {%- endif -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ m }}
+
+    - name: Debug new volumes created
+      ansible.builtin.debug:
+        msg: "New volumes: {{ new_vol_map | default({}) }}"
+
+    # =========================================================================
+    # PHASE 3 — ATTACH AND FORMAT NEW VOLUMES
+    # =========================================================================
+
+    - name: "PHASE 3 | Attach new volumes to instance"
+      amazon.aws.ec2_vol:
+        state:       present
+        id:          "{{ item.value.vol_id }}"
+        instance:    "{{ instance_id }}"
+        region:      "{{ aws_region }}"
+        delete_on_termination: false
+      loop: "{{ new_vol_map | default({}) | dict2items }}"
+      loop_control:
+        label: "{{ item.value.vol_id }} → {{ item.value.mount }}"
+      register: attach_results
+      delegate_to: localhost
+      ignore_errors: true
+
+    - name: Build attached device map
+      ansible.builtin.set_fact:
+        attached_dev_map: >-
+          {%- set m = {} -%}
+          {%- for r in (attach_results.results | default([])) -%}
+            {%- if not (r.failed | default(false)) -%}
+              {%- set dev = r.device | default(r.volume.attachment_set[0].device | default('/dev/xvdz')) -%}
+              {%- set _ = m.update({r.item.key: {'vol_id': r.item.value.vol_id, 'temp_dev': dev, 'mount': r.item.value.mount, 'service': r.item.value.service, 'new_size': r.item.value.new_size}}) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ m }}
+      when: attach_results is defined
+
+    - name: Wait for volumes to appear on instance
+      ansible.builtin.raw: sleep 10
+      ignore_errors: true
+
+    - name: "PHASE 3 | Format new volumes on instance (skip if already formatted)"
+      become: true
+      ansible.builtin.raw: |
+        set -e
+        OLD_VOL="{{ item.key }}"
+        TMP_DEV="{{ item.value.temp_dev }}"
+        # Resolve actual kernel device (AWS hint vs NVMe reality; retry up to 6x for slow enumeration)
+        REAL_DEV=$(readlink -f "$TMP_DEV" 2>/dev/null || true)
+        if [ -z "$REAL_DEV" ] || [ ! -b "$REAL_DEV" ]; then
+          VOL_SERIAL=$(echo "{{ item.value.vol_id }}" | tr -d '-' | cut -c1-20)
+          for _attempt in 1 2 3 4 5 6; do
+            REAL_DEV=$(lsblk -o NAME,SERIAL -p -d 2>/dev/null | awk -v s="$VOL_SERIAL" '$2 ~ s {print $1}' | head -1)
+            [ -n "$REAL_DEV" ] && [ -b "$REAL_DEV" ] && break
+            echo "Waiting for device (attempt $_attempt/6)..."
+            sleep 10
+          done
+        fi
+        echo "Device for {{ item.value.vol_id }}: $REAL_DEV"
+        if [ -z "$REAL_DEV" ] || [ ! -b "$REAL_DEV" ]; then
+          echo "ERROR: cannot locate block device for {{ item.value.vol_id }}"
+          exit 1
+        fi
+        if blkid "$REAL_DEV" 2>/dev/null | grep -q TYPE=; then
+          echo "Already formatted — skipping mkfs ✅"
+        elif mkfs.xfs -f "$REAL_DEV" 2>/dev/null; then
+          echo "Formatted $REAL_DEV as xfs ✅"
+        else
+          mkfs.ext4 "$REAL_DEV" && echo "Formatted $REAL_DEV as ext4 ✅"
+        fi
+      loop: "{{ attached_dev_map | default({}) | dict2items }}"
+      loop_control:
+        label: "{{ item.value.vol_id }} → {{ item.value.mount }}"
+      register: format_results
+      ignore_errors: true
+      when: not dry_run
+
+    - name: Debug format results
+      ansible.builtin.debug:
+        msg: "{{ item.stdout_lines | default([]) }}"
+      loop: "{{ format_results.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.value.mount | default('unknown') }}"
+      when: format_results is defined
+
+    # =========================================================================
+    # PHASE 4 — RSYNC BULK COPY (service stays running)
+    # =========================================================================
+
+    - name: "PHASE 4 | Mount new volumes and start background rsync"
+      become: true
+      ansible.builtin.raw: |
+        set -e
+        OLD_VOL="{{ item.key }}"
+        TMP_DEV="{{ item.value.temp_dev }}"
+        MNT="{{ item.value.mount }}"
+        SERVER_SAFE="{{ server_name | replace(' ', '_') | replace('[', '') | replace(']', '') }}"
+        MNT_SAFE="${MNT//\//_}"
+        TMPMNT="/mnt/ebs_new_${SERVER_SAFE}${MNT_SAFE}"
+
+        # Resolve actual kernel device
+        REAL_DEV=$(readlink -f "$TMP_DEV" 2>/dev/null || true)
+        if [ -z "$REAL_DEV" ] || [ ! -b "$REAL_DEV" ]; then
+          VOL_SERIAL=$(echo "{{ item.value.vol_id }}" | tr -d '-' | cut -c1-20)
+          REAL_DEV=$(lsblk -o NAME,SERIAL -p -d 2>/dev/null | awk -v s="$VOL_SERIAL" '$2 ~ s {print $1}' | head -1)
+        fi
+        echo "Bulk rsync: $MNT → $TMPMNT (device $REAL_DEV)"
+
+        umount "$TMPMNT" 2>/dev/null || true
+        mkdir -p "$TMPMNT"
+        mount "$REAL_DEV" "$TMPMNT"
+        echo "Mounted $REAL_DEV at $TMPMNT ✅"
+
+        LOG="/tmp/rsync_${SERVER_SAFE}${MNT_SAFE}.log"
+        PID="/tmp/rsync_${SERVER_SAFE}${MNT_SAFE}.pid"
+
+        # Start rsync in background
+        nohup rsync -avz --progress --stats \
+          --exclude=lost+found \
+          "$MNT/" "$TMPMNT/" \
+          > "$LOG" 2>&1 &
+        echo $! > "$PID"
+        echo "rsync started PID=$(cat $PID) log=$LOG ✅"
+      loop: "{{ attached_dev_map | default({}) | dict2items }}"
+      loop_control:
+        label: "{{ item.value.mount }}"
+      register: rsync_start_results
+      ignore_errors: true
+      when: not dry_run
+
+    - name: Debug rsync start
+      ansible.builtin.debug:
+        msg: "{{ item.stdout_lines | default([]) }}"
+      loop: "{{ rsync_start_results.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.value.mount | default('unknown') }}"
+      when: rsync_start_results is defined
+
+    - name: "PHASE 4 | Wait and monitor rsync until complete"
+      become: true
+      ansible.builtin.raw: |
+        SERVER_SAFE="{{ server_name | replace(' ', '_') | replace('[', '') | replace(']', '') }}"
+        MNT_SAFE="{{ item.value.mount | replace('/', '_') }}"
+        PID="/tmp/rsync_${SERVER_SAFE}${MNT_SAFE}.pid"
+        LOG="/tmp/rsync_${SERVER_SAFE}${MNT_SAFE}.log"
+        TIMEOUT={{ rsync_timeout_s }}
+        ELAPSED=0
+        INTERVAL=60
+
+        echo "Monitoring rsync for {{ item.value.mount }}..."
+        while [ $ELAPSED -lt $TIMEOUT ]; do
+          if [ -f "$PID" ] && kill -0 $(cat "$PID") 2>/dev/null; then
+            echo "  Still running (${ELAPSED}s elapsed)..."
+            tail -3 "$LOG" 2>/dev/null || true
+            sleep $INTERVAL
+            ELAPSED=$((ELAPSED + INTERVAL))
+          else
+            echo "rsync complete for {{ item.value.mount }} ✅"
+            tail -10 "$LOG" 2>/dev/null || true
+            break
+          fi
+        done
+
+        if [ $ELAPSED -ge $TIMEOUT ]; then
+          echo "ERROR: rsync timed out after ${TIMEOUT}s for {{ item.value.mount }}"
+          exit 1
+        fi
+      loop: "{{ attached_dev_map | default({}) | dict2items }}"
+      loop_control:
+        label: "{{ item.value.mount }}"
+      register: rsync_wait_results
+      ignore_errors: true
+      when: not dry_run
+      # Give each volume up to rsync_timeout_s + buffer
+      timeout: "{{ rsync_timeout_s | int + 300 }}"
+
+    - name: Debug rsync completion
+      ansible.builtin.debug:
+        msg: "{{ item.stdout_lines | default([]) | last | default('no output') }}"
+      loop: "{{ rsync_wait_results.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.value.mount | default('unknown') }}"
+      when: rsync_wait_results is defined
+
+    # =========================================================================
+    # PHASE 5 — DELTA SYNC AND SWAP (brief downtime per volume)
+    # =========================================================================
+
+    - name: "PHASE 5 | Stop service for delta sync"
+      become: true
+      ansible.builtin.raw: |
+        SVC="{{ item.value.service }}"
+        systemctl stop "$SVC" 2>/dev/null || service "$SVC" stop 2>/dev/null || echo "Service $SVC stopped"
+        sleep 3
+        STATUS=$(systemctl is-active "$SVC" 2>/dev/null || echo "stopped")
+        echo "Service $SVC status: $STATUS"
+        if [ "$STATUS" != "stopped" ] && [ "$STATUS" != "inactive" ] && [ "$STATUS" != "failed" ]; then
+          echo "WARNING: Service may still be running — check manually"
+        fi
+      # Stop service once per unique service on this host
+      loop: "{{ attached_dev_map | default({}) | dict2items | unique(attribute='value.service') }}"
+      loop_control:
+        label: "{{ item.value.service }}"
+      register: stop_service_results
+      ignore_errors: true
+      when: not dry_run
+
+    - name: "PHASE 5 | Delta rsync (only changed files)"
+      become: true
+      ansible.builtin.raw: |
+        SERVER_SAFE="{{ server_name | replace(' ', '_') | replace('[', '') | replace(']', '') }}"
+        MNT="{{ item.value.mount }}"
+        MNT_SAFE="${MNT//\//_}"
+        TMPMNT="/mnt/ebs_new_${SERVER_SAFE}${MNT_SAFE}"
+        LOG="/tmp/rsync_${SERVER_SAFE}${MNT_SAFE}.log"
+
+        echo "Delta rsync: $MNT → $TMPMNT"
+        rsync -avz --update --stats \
+          --exclude=lost+found \
+          "$MNT/" "$TMPMNT/" \
+          >> "$LOG" 2>&1
+        RC=$?
+        [ "$RC" = "23" ] && echo "rsync warning: some special files skipped (OK) ✅" || true
+        [ "$RC" != "0" ] && [ "$RC" != "23" ] && { echo "ERROR: rsync failed (code $RC)"; exit 1; } || true
+
+        echo "Delta rsync complete ✅"
+        echo "Source files : $(find "$MNT"    -type f 2>/dev/null | wc -l)"
+        echo "Target files : $(find "$TMPMNT" -type f 2>/dev/null | wc -l)"
+      loop: "{{ attached_dev_map | default({}) | dict2items }}"
+      loop_control:
+        label: "{{ item.value.mount }}"
+      register: delta_rsync_results
+      ignore_errors: true
+      when: not dry_run
+      timeout: "{{ delta_timeout_s | int + 60 }}"
+
+    - name: Debug delta rsync
+      ansible.builtin.debug:
+        msg: "{{ item.stdout_lines | default([]) }}"
+      loop: "{{ delta_rsync_results.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.value.mount | default('unknown') }}"
+      when: delta_rsync_results is defined
+
+    - name: "PHASE 5 | Unmount old and temp volumes"
+      become: true
+      ansible.builtin.raw: |
+        MNT="{{ item.value.mount }}"
+        SERVER_SAFE="{{ server_name | replace(' ', '_') | replace('[', '') | replace(']', '') }}"
+        MNT_SAFE="${MNT//\//_}"
+        TMPMNT="/mnt/ebs_new_${SERVER_SAFE}${MNT_SAFE}"
+
+        umount "$MNT"    2>/dev/null || true
+        umount "$TMPMNT" 2>/dev/null || true
+        echo "Unmounted $MNT and $TMPMNT ✅"
+      loop: "{{ attached_dev_map | default({}) | dict2items }}"
+      loop_control:
+        label: "{{ item.value.mount }}"
+      ignore_errors: true
+      when: not dry_run
+
+    - name: "PHASE 5 | Detach new volumes via AWS CLI (detach only — data is preserved)"
+      ansible.builtin.shell: |
+        STATE=$(aws ec2 describe-volumes --volume-ids "{{ item.value.vol_id }}" \
+          --region "{{ aws_region }}" \
+          --query "Volumes[0].State" --output text 2>/dev/null || echo "unknown")
+        if [ "$STATE" = "available" ]; then
+          echo "{{ item.value.vol_id }} already detached ✅"
+        else
+          aws ec2 detach-volume --volume-id "{{ item.value.vol_id }}" \
+            --region "{{ aws_region }}" > /dev/null
+          aws ec2 wait volume-available --volume-ids "{{ item.value.vol_id }}" \
+            --region "{{ aws_region }}"
+          echo "{{ item.value.vol_id }} detached ✅"
+        fi
+      loop: "{{ attached_dev_map | default({}) | dict2items }}"
+      loop_control:
+        label: "{{ item.value.vol_id }} (new vol for {{ item.value.mount }})"
+      register: detach_new_results
+      delegate_to: localhost
+      ignore_errors: true
+      when: not dry_run
+
+    - name: "PHASE 5 | Compute free /dev/xvd* slots for all volumes in one query"
+      # Runs ONCE and outputs N lines (one free slot per volume needed).
+      # A single query avoids the race where a loop returns the same slot
+      # N times because the instance block-device list hasn't changed yet.
+      ansible.builtin.shell: |
+        USED=$(aws ec2 describe-instances \
+          --instance-ids "{{ instance_id }}" \
+          --region "{{ aws_region }}" \
+          --query "Reservations[0].Instances[0].BlockDeviceMappings[].DeviceName" \
+          --output text 2>/dev/null || echo "")
+        NEEDED={{ attached_dev_map | default({}) | length }}
+        FOUND=0
+        for letter in b c d e f g h i j k l m n o p q r s t u v w x y z; do
+          candidate="/dev/xvd${letter}"
+          if ! echo "$USED" | grep -qF "$candidate"; then
+            echo "$candidate"
+            FOUND=$((FOUND + 1))
+            [ $FOUND -ge $NEEDED ] && exit 0
+          fi
+        done
+        [ $FOUND -lt $NEEDED ] && { echo "ERROR: not enough free device slots" >&2; exit 1; }
+      delegate_to: localhost
+      register: all_free_devs
+      ignore_errors: true
+      when: not dry_run
+
+    - name: "PHASE 5 | Build reattach device map (one unique slot per volume)"
+      ansible.builtin.set_fact:
+        reattach_dev_map: >-
+          {%- set m = {} -%}
+          {%- set slots = (all_free_devs.stdout | default('') ).splitlines() -%}
+          {%- set entries = (attached_dev_map | default({}) | dict2items) -%}
+          {%- for i in range(entries | length) -%}
+            {%- set entry = entries[i] -%}
+            {%- set dev   = slots[i] | default('') | trim -%}
+            {%- if dev and not dev.startswith('ERROR') -%}
+              {%- set _ = m.update({entry.key: {'vol_id': entry.value.vol_id, 'mount': entry.value.mount, 'service': entry.value.service, 'new_size': entry.value.new_size, 'swap_dev': dev}}) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ m }}
+      when: all_free_devs is defined
+
+    - name: "PHASE 5 | Re-attach new volumes using free /dev/xvd* slot"
+      amazon.aws.ec2_vol:
+        state:       present
+        id:          "{{ item.value.vol_id }}"
+        instance:    "{{ instance_id }}"
+        device_name: "{{ item.value.swap_dev }}"
+        region:      "{{ aws_region }}"
+        delete_on_termination: false
+      loop: "{{ reattach_dev_map | default({}) | dict2items }}"
+      loop_control:
+        label: "{{ item.value.vol_id }} → {{ item.value.mount }} at {{ item.value.swap_dev }}"
+      register: reattach_results
+      delegate_to: localhost
+      ignore_errors: true
+      when: not dry_run
+
+    - name: Wait for volumes to appear after re-attach
+      ansible.builtin.raw: sleep 10
+      ignore_errors: true
+      when: not dry_run
+
+    - name: "PHASE 5 | Mount new volumes and update fstab"
+      become: true
+      ansible.builtin.raw: |
+        NEW_VOL="{{ item.value.vol_id }}"
+        MNT="{{ item.value.mount }}"
+        SWAP_DEV="{{ item.value.swap_dev }}"
+
+        # Resolve real kernel device by volume serial (retry up to 6x for slow NVMe enumeration)
+        REAL_DEV=$(readlink -f "$SWAP_DEV" 2>/dev/null || true)
+        if [ -z "$REAL_DEV" ] || [ ! -b "$REAL_DEV" ]; then
+          VOL_SERIAL=$(echo "$NEW_VOL" | tr -d '-' | cut -c1-20)
+          for _attempt in 1 2 3 4 5 6; do
+            REAL_DEV=$(lsblk -o NAME,SERIAL -p -d 2>/dev/null | awk -v s="$VOL_SERIAL" '$2 ~ s {print $1}' | head -1)
+            [ -n "$REAL_DEV" ] && [ -b "$REAL_DEV" ] && break
+            echo "Waiting for device (attempt $_attempt/6)..."
+            sleep 10
+          done
+        fi
+        echo "Device for $NEW_VOL: $REAL_DEV"
+
+        mkdir -p "$MNT"
+        mount "$REAL_DEV" "$MNT" && echo "Mounted $REAL_DEV at $MNT ✅" || { echo "ERROR: mount failed"; exit 1; }
+        df -h "$MNT"
+
+        # Update fstab
+        UUID=$(blkid -s UUID -o value "$REAL_DEV" 2>/dev/null || echo '')
+        if [ -n "$UUID" ]; then
+          sed -i "\|$MNT|d" /etc/fstab
+          FSTYPE=$(blkid -s TYPE -o value "$REAL_DEV" 2>/dev/null || echo xfs)
+          echo "UUID=$UUID  $MNT  $FSTYPE  defaults  0  2" >> /etc/fstab
+          echo "fstab updated UUID=$UUID ✅"
+        else
+          echo "WARNING: Could not get UUID — update /etc/fstab manually for $MNT"
+        fi
+
+        # Cleanup temp files
+        SERVER_SAFE="{{ server_name | replace(' ', '_') | replace('[', '') | replace(']', '') }}"
+        MNT_SAFE="${MNT//\//_}"
+        rm -f "/tmp/rsync_${SERVER_SAFE}${MNT_SAFE}.log" "/tmp/rsync_${SERVER_SAFE}${MNT_SAFE}.pid" 2>/dev/null || true
+      loop: "{{ reattach_dev_map | default({}) | dict2items }}"
+      loop_control:
+        label: "{{ item.value.vol_id }} → {{ item.value.mount }}"
+      register: mount_results
+      ignore_errors: true
+      when: not dry_run
+
+    - name: Debug mount results
+      ansible.builtin.debug:
+        msg: "{{ item.stdout_lines | default([]) }}"
+      loop: "{{ mount_results.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.value.mount | default('unknown') }}"
+      when: mount_results is defined
+
+    - name: "PHASE 5 | Track successfully mounted volumes"
+      ansible.builtin.set_fact:
+        mounted_vol_map: >-
+          {%- set m = {} -%}
+          {%- for r in (mount_results.results | default([])) -%}
+            {%- if not r.failed | default(false) -%}
+              {%- set _ = m.update({r.item.key: r.item.value}) -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ m }}
+      when: mount_results is defined
+
+    - name: "PHASE 5 | Detach OLD volumes via AWS CLI (only for successfully mounted new volumes)"
+      ansible.builtin.shell: |
+        STATE=$(aws ec2 describe-volumes --volume-ids "{{ item.key }}" \
+          --region "{{ aws_region }}" \
+          --query "Volumes[0].State" --output text 2>/dev/null || echo "unknown")
+        if [ "$STATE" = "available" ]; then
+          echo "{{ item.key }} already detached ✅"
+        else
+          aws ec2 detach-volume --volume-id "{{ item.key }}" \
+            --region "{{ aws_region }}" > /dev/null
+          aws ec2 wait volume-available --volume-ids "{{ item.key }}" \
+            --region "{{ aws_region }}"
+          echo "{{ item.key }} detached ✅"
+        fi
+      loop: "{{ mounted_vol_map | default({}) | dict2items }}"
+      loop_control:
+        label: "{{ item.key }} (old vol for {{ item.value.mount }})"
+      register: detach_old_results
+      delegate_to: localhost
+      ignore_errors: true
+      when: not dry_run
+
+    - name: "PHASE 5 | Start service"
+      become: true
+      ansible.builtin.raw: |
+        SVC="{{ item.value.service }}"
+        systemctl start "$SVC" 2>/dev/null || service "$SVC" start 2>/dev/null || echo "Service $SVC start attempted"
+        sleep 5
+        STATUS=$(systemctl is-active "$SVC" 2>/dev/null || echo "check manually")
+        echo "Service $SVC status: $STATUS"
+      loop: "{{ attached_dev_map | default({}) | dict2items | unique(attribute='value.service') }}"
+      loop_control:
+        label: "{{ item.value.service }}"
+      register: start_service_results
+      ignore_errors: true
+      when: not dry_run
+
+    # =========================================================================
+    # PHASE 5 — LVM SKIP WARNING
+    # =========================================================================
+
+    - name: "LVM volumes — print manual instructions"
+      ansible.builtin.debug:
+        msg:
+          - "======================================================="
+          - "⚠️  SKIPPED LVM VOLUME on {{ server_name }}"
+          - "  Mount point : {{ item.mount_point }}"
+          - "  Device      : {{ item.device }}"
+          - "  Old volume  : {{ item.old_vol_id }}"
+          - "  Target size : {{ item.new_size_gb }}GB"
+          - "======================================================="
+          - "LVM volumes cannot be reduced with a simple volume swap."
+          - "Manual options:"
+          - "  1. pvmove + vgreduce to shrink the LVM physical volume"
+          - "  2. Create new smaller LVM on a new volume and rsync data"
+          - "  Contact your Linux admin for LVM resize procedure."
+          - "======================================================="
+      loop: "{{ host_volumes }}"
+      loop_control:
+        label: "{{ item.mount_point }}"
+      when: item.lvm | bool
+
+    # =========================================================================
+    # VERIFICATION — disk usage after swap
+    # =========================================================================
+
+    - name: "VERIFY | Check disk usage after swap"
+      ansible.builtin.raw: |
+        df -h --output=source,size,used,avail,pcent,target 2>/dev/null | \
+        grep -v tmpfs | grep -v devtmpfs | grep -v loop
+      register: df_after
+      ignore_errors: true
+      ignore_unreachable: true
+
+    - name: Debug disk usage after swap
+      ansible.builtin.debug:
+        msg: "{{ df_after.stdout_lines | default([]) }}"
+      when: df_after is defined
+
+    - name: "VERIFY | Check service status"
+      ansible.builtin.raw: |
+        {%- set services = [] -%}
+        {%- for v in host_volumes -%}
+          {%- if not v.lvm and v.service not in services -%}
+            {%- set _ = services.append(v.service) -%}
+          {%- endif -%}
+        {%- endfor -%}
+        {% for svc in services %}
+        echo "{{ svc }}: $(systemctl is-active {{ svc }} 2>/dev/null || service {{ svc }} status 2>/dev/null | head -1 || echo 'check manually')"
+        {% endfor %}
+      register: service_status
+      ignore_errors: true
+      ignore_unreachable: true
+
+    - name: Debug service status
+      ansible.builtin.debug:
+        msg: "{{ service_status.stdout_lines | default([]) }}"
+      when: service_status is defined
+
+    # =========================================================================
+    # RESULTS — write CSV and upload to S3
+    # =========================================================================
+
+    - name: Write results to CSV
+      ansible.builtin.lineinfile:
+        path: "{{ ebs_reduce_csv }}"
+        line: >-
+          {{ instance_id }},{{ server_name }},{{ item.value.mount }},{{ item.key }},{{ item.value.vol_id }},
+          unknown,{{ item.value.new_size }},unknown,
+          {{ 'DRY_RUN' if dry_run else ('COMPLETE' if not (mount_results.results | default([]) | selectattr('item.key', 'eq', item.key) | selectattr('failed', 'defined') | selectattr('failed') | list | length > 0) else 'FAILED') }},
+          {{ snap_id_map[item.key] | default('no-snapshot') }},
+        create: true
+      delegate_to: localhost
+      loop: "{{ attached_dev_map | default({}) | dict2items }}"
+      loop_control:
+        label: "{{ item.value.mount }}"
+      ignore_errors: true
+
+    # =========================================================================
+    # FINALISE — upload to S3 (run once after all hosts)
+    # =========================================================================
+
+    - name: Set report timestamp
+      ansible.builtin.set_fact:
+        report_timestamp: "{{ now(utc=true, fmt='%Y-%m-%d_%H-%M') }}"
+      delegate_to: localhost
+      run_once: true
+
+    - name: Upload results CSV to S3
+      amazon.aws.s3_object:
+        bucket: "{{ s3_bucket }}"
+        object: "{{ s3_prefix }}/ebs_reduce_results_{{ report_timestamp }}.csv"
+        src:    "{{ ebs_reduce_csv }}"
+        mode:   put
+        region: "{{ aws_region }}"
+      delegate_to: localhost
+      run_once: true
+      register: s3_upload
+      ignore_errors: true
+
+    - name: Upload failed hosts to S3
+      amazon.aws.s3_object:
+        bucket: "{{ s3_bucket }}"
+        object: "{{ s3_prefix }}/ebs_reduce_failed_{{ report_timestamp }}.csv"
+        src:    "{{ ebs_reduce_failed }}"
+        mode:   put
+        region: "{{ aws_region }}"
+      delegate_to: localhost
+      run_once: true
+      ignore_errors: true
+
+    - name: Final summary
+      ansible.builtin.debug:
+        msg:
+          - "=============================================="
+          - " EBS Reduction Complete — {{ server_name }}"
+          - "=============================================="
+          - " Instance   : {{ instance_id }}"
+          - " Volumes    : {{ host_volumes | length }} total"
+          - " LVM skipped: {{ host_volumes | selectattr('lvm') | list | length }}"
+          - " Processed  : {{ attached_dev_map | default({}) | length }}"
+          - " Dry run    : {{ dry_run }}"
+          - " Results CSV: {{ ebs_reduce_csv }}"
+          - " S3 upload  : {{ 'OK' if s3_upload is not failed else 'FAILED' }}"
+          - "=============================================="
+          - " ⚠️  Old volumes are DETACHED but NOT deleted"
+          - " ⚠️  Verify services before deleting old vols"
+          - "=============================================="
+      delegate_to: localhost
+      run_once: true

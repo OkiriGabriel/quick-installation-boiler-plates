@@ -1,5 +1,7 @@
 # DevOps tooling (Windows)
 
+Repo index: [`../README.md`](../README.md). EBS reduction: [`../ebs-reduction/README.md`](../ebs-reduction/README.md).
+
 PowerShell boilerplates for a typical **Windows 10/11** (or Windows Server 2019+) workstation or build agent. Package installs use **[winget](https://learn.microsoft.com/en-us/windows/package-manager/winget/)** (App Installer from Microsoft Store) unless noted.
 
 This is **not** a 1:1 copy of `../devops-server-boilerplate/` (Linux). On Windows you often mix:

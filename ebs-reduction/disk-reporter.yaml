@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
-  Windows EBS Disk Usage Reporter - Attaches IAM role to Windows EC2 instances,
+  Linux EBS Disk Usage Reporter - Attaches IAM role to Linux EC2 instances,
   collects disk usage via SSM Run Command, and uploads CSV to S3.
 
 Parameters:
@@ -18,7 +18,7 @@ Parameters:
     Type: String
     Description: >
       (Optional) EC2 tag key to filter which instances to scan.
-      Leave blank to scan ALL running Windows instances.
+      Leave blank to scan ALL running Linux instances.
     Default: ""
 
   TargetTagValue:
@@ -26,16 +26,42 @@ Parameters:
     Description: EC2 tag value to match (used only if TargetTagKey is set)
     Default: ""
 
+  SkipKubernetesNodes:
+    Type: String
+    Description: >
+      Set to "true" to exclude Kubernetes worker nodes from the disk report.
+      Nodes are detected by the presence of /var/lib/kubelet mounts.
+    Default: "false"
+    AllowedValues:
+      - "true"
+      - "false"
+
 # ─────────────────────────────────────────────────────────────────────────────
 # IAM ROLE FOR EC2 INSTANCES
 # ─────────────────────────────────────────────────────────────────────────────
 Resources:
 
-  # Role attached to Windows EC2 instances so SSM Agent can communicate
-  WindowsDiskReporterInstanceRole:
+  # Managed policy: allows instance to upload CSV reports to S3
+  DiskReporterS3WritePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "LinuxDiskReporter-S3WritePolicy-${AWS::Region}"
+      Description: "Allows Linux disk reporter instances to upload CSV reports to S3"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowS3ReportUpload
+            Effect: Allow
+            Action:
+              - s3:PutObject
+              - s3:PutObjectAcl
+            Resource: !Sub "arn:aws:s3:::${S3BucketName}/${S3KeyPrefix}*"
+
+  # Role attached to Linux EC2 instances so SSM Agent can communicate
+  LinuxDiskReporterInstanceRole:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: !Sub "WindowsDiskReporter-InstanceRole-${AWS::Region}"
+      RoleName: !Sub "LinuxDiskReporter-InstanceRole-${AWS::Region}"
       Description: "Allows SSM Agent to manage the instance and write disk reports to S3"
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
@@ -47,33 +73,79 @@ Resources:
       ManagedPolicyArns:
         # Core SSM connectivity (Run Command, Session Manager, Patch Manager)
         - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
-      Policies:
-        - PolicyName: DiskReporterS3WritePolicy
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Sid: AllowS3ReportUpload
-                Effect: Allow
-                Action:
-                  - s3:PutObject
-                  - s3:PutObjectAcl
-                Resource: !Sub "arn:aws:s3:::${S3BucketName}/${S3KeyPrefix}*"
+        - !Ref DiskReporterS3WritePolicy
 
-  WindowsDiskReporterInstanceProfile:
+  LinuxDiskReporterInstanceProfile:
     Type: AWS::IAM::InstanceProfile
     Properties:
-      InstanceProfileName: WindowsDiskReporter-InstanceProfile
+      InstanceProfileName: LinuxDiskReporter-InstanceProfile
       Roles:
-        - !Ref WindowsDiskReporterInstanceRole
+        - !Ref LinuxDiskReporterInstanceRole
 
 # ─────────────────────────────────────────────────────────────────────────────
 # LAMBDA EXECUTION ROLE
 # ─────────────────────────────────────────────────────────────────────────────
 
+  # Managed policy: Lambda permissions to orchestrate the disk report
+  DiskReporterLambdaPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "LinuxDiskReporter-LambdaPolicy-${AWS::Region}"
+      Description: "Permissions for the LinuxDiskReporter Lambda function"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # EC2 – describe instances and volumes
+          - Sid: EC2Describe
+            Effect: Allow
+            Action:
+              - ec2:DescribeInstances
+              - ec2:DescribeVolumes
+              - ec2:DescribeInstanceAttribute
+            Resource: "*"
+
+          # IAM – attach role/profile to instances that lack one
+          - Sid: IAMManageProfile
+            Effect: Allow
+            Action:
+              - iam:PassRole
+              - iam:GetInstanceProfile
+              - iam:ListInstanceProfiles
+              - iam:AttachRolePolicy
+            Resource: "*"
+
+          # EC2 – associate instance profile
+          - Sid: EC2AssociateProfile
+            Effect: Allow
+            Action:
+              - ec2:AssociateIamInstanceProfile
+            Resource: "*"
+
+          # SSM – send commands and poll results
+          - Sid: SSMRunCommand
+            Effect: Allow
+            Action:
+              - ssm:SendCommand
+              - ssm:GetCommandInvocation
+              - ssm:ListCommandInvocations
+              - ssm:DescribeInstanceInformation
+            Resource: "*"
+
+          # S3 – write the consolidated CSV and per-instance raw outputs
+          - Sid: S3Write
+            Effect: Allow
+            Action:
+              - s3:PutObject
+              - s3:GetObject
+              - s3:ListBucket
+            Resource:
+              - !Sub "arn:aws:s3:::${S3BucketName}"
+              - !Sub "arn:aws:s3:::${S3BucketName}/*"
+
   LambdaDiskReporterRole:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: !Sub "WindowsDiskReporter-LambdaRole-${AWS::Region}"
+      RoleName: !Sub "LinuxDiskReporter-LambdaRole-${AWS::Region}"
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -83,68 +155,18 @@ Resources:
             Action: sts:AssumeRole
       ManagedPolicyArns:
         - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
-      Policies:
-        - PolicyName: DiskReporterLambdaPolicy
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              # EC2 – describe instances and volumes
-              - Sid: EC2Describe
-                Effect: Allow
-                Action:
-                  - ec2:DescribeInstances
-                  - ec2:DescribeVolumes
-                  - ec2:DescribeInstanceAttribute
-                Resource: "*"
-
-              # IAM – attach role/profile to instances that lack one
-              - Sid: IAMManageProfile
-                Effect: Allow
-                Action:
-                  - iam:PassRole
-                  - iam:GetInstanceProfile
-                  - iam:ListInstanceProfiles
-                  - iam:AttachRolePolicy
-                Resource: "*"
-
-              # EC2 – associate instance profile
-              - Sid: EC2AssociateProfile
-                Effect: Allow
-                Action:
-                  - ec2:AssociateIamInstanceProfile
-                Resource: "*"
-
-              # SSM – send commands and poll results
-              - Sid: SSMRunCommand
-                Effect: Allow
-                Action:
-                  - ssm:SendCommand
-                  - ssm:GetCommandInvocation
-                  - ssm:ListCommandInvocations
-                  - ssm:DescribeInstanceInformation
-                Resource: "*"
-
-              # S3 – write the consolidated CSV and per-instance raw outputs
-              - Sid: S3Write
-                Effect: Allow
-                Action:
-                  - s3:PutObject
-                  - s3:GetObject
-                  - s3:ListBucket
-                Resource:
-                  - !Sub "arn:aws:s3:::${S3BucketName}"
-                  - !Sub "arn:aws:s3:::${S3BucketName}/*"
+        - !Ref DiskReporterLambdaPolicy
 
 # ─────────────────────────────────────────────────────────────────────────────
 # LAMBDA FUNCTION
 # ─────────────────────────────────────────────────────────────────────────────
 
-  WindowsDiskReporterLambda:
+  LinuxDiskReporterLambda:
     Type: AWS::Lambda::Function
     Properties:
-      FunctionName: WindowsDiskReporter
+      FunctionName: LinuxDiskReporter
       Description: >
-        Discovers Windows EC2 instances, ensures SSM role is attached,
+        Discovers Linux EC2 instances, ensures SSM role is attached,
         collects EBS disk usage via SSM Run Command, and writes a CSV to S3.
       Handler: index.lambda_handler
       Runtime: python3.12
@@ -157,24 +179,26 @@ Resources:
           S3_PREFIX: !Ref S3KeyPrefix
           TARGET_TAG_KEY: !Ref TargetTagKey
           TARGET_TAG_VALUE: !Ref TargetTagValue
-          BASELINE_PROFILE: WindowsDiskReporter-InstanceProfile
-          BASELINE_ROLE: !Sub "WindowsDiskReporter-InstanceRole-${AWS::Region}"
+          BASELINE_PROFILE: LinuxDiskReporter-InstanceProfile
+          BASELINE_ROLE: !Sub "LinuxDiskReporter-InstanceRole-${AWS::Region}"
           SSM_POLICY_ARN: arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+          SKIP_K8S_NODES: !Ref SkipKubernetesNodes
       Code:
         ZipFile: |
           """
-          Windows EBS Disk Usage Reporter
-          ================================
-          1.  Discovers all running Windows EC2 instances (optionally filtered by tag).
+          Linux EBS Disk Usage Reporter
+          ==============================
+          1.  Discovers all running Linux EC2 instances (optionally filtered by tag).
           2.  Ensures every instance has an IAM profile with SSM permissions.
-          3.  Runs a PowerShell script via SSM Run Command to gather:
-                – Logical disk stats (drive letter, size, used, free, %)
+          3.  Runs a bash script via SSM Run Command to gather:
+                – Logical disk stats (mount point, size, used, free, %)
+                – Filesystem type from /proc/mounts
                 – Attached EBS volume metadata from EC2 API
           4.  Merges the data and writes one consolidated CSV to S3.
 
           CSV columns:
             hostname, ip, ec2_name, os_type, filesystem, size, used,
-            available, use_percent, mountpoint, volume_type,
+            available, use_percent, mountpoint, volume_ids, volume_type,
             total_all_volumes, above_2T
           """
 
@@ -188,41 +212,80 @@ Resources:
           S3_PREFIX      = os.environ.get("S3_PREFIX", "disk-reports/")
           TAG_KEY        = os.environ.get("TARGET_TAG_KEY", "")
           TAG_VALUE      = os.environ.get("TARGET_TAG_VALUE", "")
-          BASELINE_PROF  = os.environ.get("BASELINE_PROFILE", "WindowsDiskReporter-InstanceProfile")
+          BASELINE_PROF  = os.environ.get("BASELINE_PROFILE", "LinuxDiskReporter-InstanceProfile")
           BASELINE_ROLE  = os.environ.get("BASELINE_ROLE", "")
           SSM_POLICY_ARN = os.environ.get("SSM_POLICY_ARN", "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore")
+          SKIP_K8S_NODES = os.environ.get("SKIP_K8S_NODES", "false").lower() == "true"
 
-          # PowerShell script executed on each Windows instance via SSM Run Command.
-          # Returns a JSON array – one object per logical drive.
-          POWERSHELL_SCRIPT = r"""
-          $hostname = $env:COMPUTERNAME
-          $ip       = (Get-NetIPAddress -AddressFamily IPv4 |
-                       Where-Object { $_.InterfaceAlias -notmatch 'Loopback' } |
-                       Select-Object -First 1).IPAddress
+          # Bash script executed on each Linux instance via SSM Run Command.
+          # Returns a JSON array – one object per mounted filesystem.
+          # Skips pseudo/virtual filesystems (tmpfs, devtmpfs, etc.)
+          BASH_SCRIPT = r"""#!/bin/bash
+          python3 - <<'PYEOF'
+          import subprocess, json, re, shutil
 
-          $drives = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Root -match '^[A-Z]:\\$' }
-          $results = @()
+          hostname = subprocess.check_output(['hostname', '-s']).decode().strip()
+          ip = subprocess.check_output(['hostname', '-I']).decode().strip().split()[0]
 
-          foreach ($d in $drives) {
-              $usedGB      = [math]::Round(($d.Used) / 1GB, 2)
-              $freeGB      = [math]::Round(($d.Free) / 1GB, 2)
-              $totalGB     = [math]::Round(($d.Used + $d.Free) / 1GB, 2)
-              $usePercent  = if ($totalGB -gt 0) { [math]::Round(($usedGB / $totalGB) * 100, 1) } else { 0 }
-              $mountpoint  = $d.Root.TrimEnd('\')
+          # Only real block-device filesystems (EBS-backed).
+          # vfat/efivarfs = EFI boot partitions; nfs/nfs4/cifs = network shares.
+          skip_fs = re.compile(
+              r'^(tmpfs|devtmpfs|overlay|squashfs|iso9660|sysfs|proc|cgroup|devpts|'
+              r'securityfs|hugetlbfs|mqueue|pstore|bpf|tracefs|debugfs|fusectl|'
+              r'configfs|ramfs|vfat|efivarfs|nfs|nfs4|cifs|smb|fuse\.glusterfs|autofs)$'
+          )
 
-              $results += [PSCustomObject]@{
-                  hostname   = $hostname
-                  ip         = $ip
-                  filesystem = "NTFS"
-                  size_gb    = $totalGB
-                  used_gb    = $usedGB
-                  free_gb    = $freeGB
-                  use_pct    = $usePercent
-                  mountpoint = $mountpoint
-              }
-          }
+          # Build mount table from /proc/mounts: mountpoint -> (device, fstype)
+          mounts = {}
+          with open('/proc/mounts') as f:
+              for line in f:
+                  parts = line.split()
+                  if len(parts) >= 3:
+                      mounts[parts[1]] = (parts[0], parts[2])
 
-          $results | ConvertTo-Json -Compress
+          # Mountpoint prefixes that are never useful data volumes
+          skip_mounts = re.compile(
+              r'^(/boot(/.*)?'                        # /boot and /boot/efi
+              r'|/var/lib/kubelet/plugins/'           # k8s CSI globalmount (duplicate of pod bind)
+              r'|/var/lib/kubelet/pods/)'             # k8s per-pod volume bind-mounts
+          )
+
+          seen_devices = set()
+          results = []
+          for mountpoint, (device, fstype) in mounts.items():
+              # Only include real block devices (rules out NFS, efivarfs, k8s bind-mounts, etc.)
+              if not device.startswith('/dev/'):
+                  continue
+              if skip_fs.match(fstype):
+                  continue
+              if skip_mounts.match(mountpoint):
+                  continue
+              if device in seen_devices:
+                  continue
+              seen_devices.add(device)
+              try:
+                  usage = shutil.disk_usage(mountpoint)
+                  size_gb = usage.total / (1024 ** 3)
+                  used_gb = usage.used  / (1024 ** 3)
+                  free_gb = usage.free  / (1024 ** 3)
+                  use_pct = (usage.used / usage.total * 100) if usage.total > 0 else 0
+                  results.append({
+                      'hostname':   hostname,
+                      'ip':         ip,
+                      'filesystem': fstype,
+                      'size_gb':    round(size_gb, 2),
+                      'used_gb':    round(used_gb, 2),
+                      'free_gb':    round(free_gb, 2),
+                      'use_pct':    round(use_pct, 1),
+                      'mountpoint': mountpoint,
+                  })
+              except Exception:
+                  continue
+          # If skip-k8s is enabled and this node has kubelet mounts, report nothing
+          if __SKIP_K8S__ and any('/kubelet/' in mp for mp in mounts):
+              results = []
+          print(json.dumps(results))
+          PYEOF
           """
 
           # ──────────────────────────────────────────────────────────────────────
@@ -232,8 +295,8 @@ Resources:
               ssm  = boto3.client("ssm")
               s3   = boto3.client("s3")
 
-              instances = discover_windows_instances(ec2)
-              logger.info(f"Discovered {len(instances)} Windows instance(s)")
+              instances = discover_linux_instances(ec2)
+              logger.info(f"Discovered {len(instances)} Linux instance(s)")
 
               ensure_ssm_roles(instances, ec2, iam)
 
@@ -248,12 +311,13 @@ Resources:
 
 
           # ──────────────────────────────────────────────────────────────────────
-          def discover_windows_instances(ec2):
-              """Return list of running Windows instance dicts."""
+          def discover_linux_instances(ec2):
+              """Return list of running Linux instance dicts."""
               filters = [
                   {"Name": "instance-state-name", "Values": ["running"]},
-                  {"Name": "platform",             "Values": ["windows"]},
               ]
+              # Linux instances do NOT have the 'platform' attribute set to 'windows'.
+              # We filter them out by excluding the windows platform value.
               if TAG_KEY and TAG_VALUE:
                   filters.append({"Name": f"tag:{TAG_KEY}", "Values": [TAG_VALUE]})
 
@@ -262,7 +326,9 @@ Resources:
               for page in paginator.paginate(Filters=filters):
                   for res in page["Reservations"]:
                       for inst in res["Instances"]:
-                          instances.append(inst)
+                          # 'platform' is only set for Windows; absence means Linux/other
+                          if inst.get("Platform", "").lower() != "windows":
+                              instances.append(inst)
               return instances
 
 
@@ -302,27 +368,37 @@ Resources:
 
           # ──────────────────────────────────────────────────────────────────────
           def get_instance_volumes(ec2_client, instance_id):
-              """Return list of EBS volume details attached to the instance."""
+              """Return (volumes list, pipe-separated volume ID string) for the instance."""
               resp = ec2_client.describe_instances(InstanceIds=[instance_id])
               inst = resp["Reservations"][0]["Instances"][0]
               vol_ids = [m["Ebs"]["VolumeId"] for m in inst.get("BlockDeviceMappings", []) if "Ebs" in m]
               if not vol_ids:
-                  return []
+                  return [], ""
               vols = ec2_client.describe_volumes(VolumeIds=vol_ids)["Volumes"]
-              return vols
+              return vols, "|".join(vol_ids)
 
 
           def total_ebs_size_gb(volumes):
               return sum(v.get("Size", 0) for v in volumes)   # Size is already in GiB
 
 
+          def fmt_size(gb):
+              """Convert a GiB number to a human-readable string like 7.3GB or 1.5TB.
+              Values >= 1 PiB indicate an elastic/NFS filesystem (e.g. AWS EFS) that
+              reports its theoretical 8 EiB capacity — label those as 'elastic'."""
+              if gb >= 1024 * 1024:   # >= 1 PiB → EFS / NFS virtual capacity
+                  return "elastic"
+              if gb >= 1024:
+                  return f"{gb / 1024:.1f}TB"
+              return f"{gb:.1f}GB"
+
+
           # ──────────────────────────────────────────────────────────────────────
           def collect_disk_data(instances, ec2, ssm):
               """
-              Send PowerShell via SSM Run Command to each instance,
+              Send bash script via SSM Run Command to each instance,
               collect results, enrich with EC2 volume metadata.
               """
-              # Build a quick lookup: instance_id → instance dict
               inst_map = {i["InstanceId"]: i for i in instances}
 
               # Check which instances are currently registered with SSM
@@ -344,13 +420,16 @@ Resources:
                   logger.warning("No instances are SSM-reachable. Check SSM Agent status and IAM profile.")
                   return []
 
-              # Send Run Command (batch to all reachable targets)
+              # Inject the skip-k8s flag into the script before sending
+              script = BASH_SCRIPT.replace("__SKIP_K8S__", "True" if SKIP_K8S_NODES else "False")
+
+              # Send Run Command using AWS-RunShellScript (Linux equivalent of AWS-RunPowerShellScript)
               send_resp = ssm.send_command(
                   InstanceIds=reachable,
-                  DocumentName="AWS-RunPowerShellScript",
-                  Parameters={"commands": [POWERSHELL_SCRIPT]},
+                  DocumentName="AWS-RunShellScript",
+                  Parameters={"commands": [script]},
                   TimeoutSeconds=120,
-                  Comment="WindowsDiskReporter – disk usage collection",
+                  Comment="LinuxDiskReporter – disk usage collection",
               )
               command_id = send_resp["Command"]["CommandId"]
               logger.info(f"SSM Command ID: {command_id}")
@@ -375,12 +454,10 @@ Resources:
                   ec2_name   = next(
                       (t["Value"] for t in inst.get("Tags", []) if t["Key"] == "Name"), iid
                   )
-                  os_type    = "Windows"
-                  volumes    = get_instance_volumes(ec2, iid)
+                  os_type    = "Linux"
+                  volumes, volume_ids = get_instance_volumes(ec2, iid)
                   total_all  = total_ebs_size_gb(volumes)
-                  # Determine the primary volume type (first attached)
                   primary_vol_type = volumes[0].get("VolumeType", "unknown") if volumes else "unknown"
-                  # above_2T: is any single volume > 2 TiB?
                   above_2t   = any(v.get("Size", 0) > 2048 for v in volumes)
 
                   try:
@@ -393,7 +470,7 @@ Resources:
                           continue
 
                       raw_json = result.get("StandardOutputContent", "[]").strip()
-                      # PowerShell may return a single object (not array) for one drive
+                      # In case the script emits a single object instead of array
                       if raw_json.startswith("{"):
                           raw_json = f"[{raw_json}]"
 
@@ -403,19 +480,20 @@ Resources:
 
                       for drv in drives:
                           all_rows.append({
-                              "hostname":         hostname,
-                              "ip":               ip,
-                              "ec2_name":         ec2_name,
-                              "os_type":          os_type,
-                              "filesystem":       drv.get("filesystem", "NTFS"),
-                              "size":             drv.get("size_gb", 0),
-                              "used":             drv.get("used_gb", 0),
-                              "available":        drv.get("free_gb", 0),
-                              "use_percent":      drv.get("use_pct", 0),
-                              "mountpoint":       drv.get("mountpoint", ""),
-                              "volume_type":      primary_vol_type,
-                              "total_all_volumes": total_all,
-                              "above_2T":         "Yes" if above_2t else "No",
+                              "hostname":          hostname,
+                              "ip":                ip,
+                              "ec2_name":          ec2_name,
+                              "os_type":           os_type,
+                              "filesystem":        drv.get("filesystem", "unknown"),
+                              "size":              fmt_size(drv.get("size_gb", 0)),
+                              "used":              fmt_size(drv.get("used_gb", 0)),
+                              "available":         fmt_size(drv.get("free_gb", 0)),
+                              "use_percent":       drv.get("use_pct", 0),
+                              "mountpoint":        drv.get("mountpoint", ""),
+                              "volume_ids":        volume_ids,
+                              "volume_type":       primary_vol_type,
+                              "total_all_volumes": fmt_size(total_all),
+                              "above_2T":          "Yes" if above_2t else "No",
                           })
 
                   except Exception as e:
@@ -430,7 +508,7 @@ Resources:
               fieldnames = [
                   "hostname", "ip", "ec2_name", "os_type",
                   "filesystem", "size", "used", "available",
-                  "use_percent", "mountpoint", "volume_type",
+                  "use_percent", "mountpoint", "volume_ids", "volume_type",
                   "total_all_volumes", "above_2T",
               ]
               buf = io.StringIO()
@@ -457,36 +535,29 @@ Resources:
 
 Outputs:
   InstanceRoleName:
-    Description: "IAM Role to attach to your Windows EC2 instances"
-    Value: !Ref WindowsDiskReporterInstanceRole
+    Description: "IAM Role to attach to your Linux EC2 instances"
+    Value: !Ref LinuxDiskReporterInstanceRole
     Export:
       Name: !Sub "${AWS::StackName}-InstanceRoleName"
 
   InstanceProfileName:
-    Description: "IAM Instance Profile name to attach to Windows instances"
-    Value: !Ref WindowsDiskReporterInstanceProfile
+    Description: "IAM Instance Profile name to attach to Linux instances"
+    Value: !Ref LinuxDiskReporterInstanceProfile
     Export:
       Name: !Sub "${AWS::StackName}-InstanceProfileName"
 
   LambdaFunctionName:
     Description: "Lambda function – invoke manually or schedule to run the disk report"
-    Value: !Ref WindowsDiskReporterLambda
+    Value: !Ref LinuxDiskReporterLambda
 
   LambdaFunctionArn:
     Description: "Lambda function ARN"
-    Value: !GetAtt WindowsDiskReporterLambda.Arn
-
-  HowToAttachRoleToExistingInstance:
-    Description: "AWS CLI command to attach the profile to an existing instance"
-    Value: !Sub >
-      aws ec2 associate-iam-instance-profile
-        --instance-id i-XXXXXXXXXXXXXXXXX
-        --iam-instance-profile Name=${WindowsDiskReporterInstanceProfile}
+    Value: !GetAtt LinuxDiskReporterLambda.Arn
 
   HowToInvokeLambda:
     Description: "AWS CLI command to trigger a manual scan"
     Value: !Sub >
       aws lambda invoke
-        --function-name ${WindowsDiskReporterLambda}
+        --function-name ${LinuxDiskReporterLambda}
         --region ${AWS::Region}
         /tmp/response.json

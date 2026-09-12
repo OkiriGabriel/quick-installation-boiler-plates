@@ -7,8 +7,8 @@
 # with connection: local so AWX Job Limit (e.g. one IP) does NOT skip Prep/Finalize — Limit
 # excludes hosts: localhost, which previously skipped those plays and blocked S3 upload.
 # One instance only (pick ONE):
-#   AWX Job Template → Limit: 192.168.4.127   (simplest; matches inventory_hostname)
-#   OR extra vars:  target_host: "192.168.4.127"   OR   ebs_host_limit: "192.168.4.127"
+#   AWX Job Template → Limit: x.x.x.x   (simplest; matches inventory_hostname)
+#   OR extra vars:  target_host: "x.x.x.x"   OR   ebs_host_limit: "x.x.x.x"
 #   OR inventory source filters so this job's inventory is literally one host (no second inventory on the template).
 # EE env: use ANSIBLE_COLLECTIONS_PATH (singular), not ANSIBLE_COLLECTIONS_PATHS.
 # Job log should show play "Prep controller paths..." before "Check EBS Disk Usage"; if not, sync this file to the runner.
@@ -524,7 +524,7 @@
 
     - name: Upload success CSV to S3
       amazon.aws.s3_object:
-        bucket: ebs-reports-013680824902-eu-west-1
+        bucket: your-ebs-reports-bucket
         object: "ebs-reports/ebs_usage_report_{{ report_timestamp }}.csv"
         src: "{{ ebs_success_csv }}"
         mode: put
@@ -535,7 +535,7 @@
 
     - name: Upload failed hosts CSV to S3
       amazon.aws.s3_object:
-        bucket: ebs-reports-013680824902-eu-west-1
+        bucket: your-ebs-reports-bucket
         object: "ebs-reports/ebs_failed_hosts_{{ report_timestamp }}.csv"
         src: "{{ ebs_failed_csv }}"
         mode: put
@@ -551,5 +551,5 @@
           - "❌ Failed hosts    : {{ ebs_failed_csv }}"
           - "☁️  S3 success upload : {{ 'OK' if s3_success_upload is not failed else 'FAILED - check IAM permissions' }}"
           - "☁️  S3 failed upload  : {{ 'OK' if s3_failed_upload is not failed else 'FAILED - check IAM permissions' }}"
-          - "📁 S3 path: s3://ebs-reports-013680824902-eu-west-1/ebs-reports/ebs_usage_report_{{ report_timestamp }}.csv"
+          - "📁 S3 path: s3://your-ebs-reports-bucket/ebs-reports/ebs_usage_report_{{ report_timestamp }}.csv"
       run_once: true
